@@ -24,7 +24,10 @@ test('resumes after the first fix without repeating finished steps', async (t) =
     calls.push(name);
     if (name === 'fix:first') throw new Error('simulated crash');
   } }), /simulated crash/);
-  const result = await runCrew({ ...options, onStep: (name) => calls.push(name) });
+  const skipped = [];
+  const result = await runCrew({ ...options, onStep: (name) => calls.push(name),
+    onSkip: (name) => skipped.push(name) });
+  assert.deepEqual(skipped, ['hunt', 'diagnose:first', 'fix:first']);
   assert.deepEqual(calls, ['hunt', 'diagnose:first', 'fix:first', 'check:first',
     'diagnose:second', 'fix:second', 'check:second', 'report']);
   assert.equal(result.results.length, 2);

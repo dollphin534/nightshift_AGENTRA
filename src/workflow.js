@@ -13,7 +13,8 @@ function stepKey(runId, name, identity = '') {
 }
 
 export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
-  runsDir = process.env.RUNS_DIR || 'runs', huntTests = hunt, onStep = () => {} } = {}) {
+  runsDir = process.env.RUNS_DIR || 'runs', huntTests = hunt, onStep = () => {},
+  onSkip = () => {}, onStepStart = () => {} } = {}) {
   if (typeof runId !== 'string' || !runId.trim()) throw new Error('RUN_ID must not be empty');
   const directory = path.resolve(runsDir);
   await mkdir(directory, { recursive: true });
@@ -23,12 +24,18 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
   async function step(name, identity, execute) {
     const id = stepKey(runId, name, identity);
     const existing = await store.get(id);
-    if (existing?.status === 'succeeded') return existing.run.output;
+    if (existing?.status === 'succeeded') {
+      await onSkip(name);
+      return existing.run.output;
+    }
     const action = {
       name: 'nightshift_action',
       description: 'Execute one Night Shift operation',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-      execute: async () => execute(),
+      execute: async () => {
+        await onStepStart(name);
+        return execute();
+      },
     };
     const workflow = defineWorkflow({ name: 'Night Shift step', id: 'nightshift-step',
       steps: [toolStep('action', action)] });
@@ -70,7 +77,15 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  runCrew().then((result) => console.log(JSON.stringify(result, null, 2))).catch((error) => {
+  runCrew({
+    onSkip: (name) => console.log(`SKIPPED ${name}`),
+    onStepStart: async (name) => {
+      if (process.env.NIGHTSHIFT_PLUG_TEST === '1' && name.startsWith('fix:')) {
+        console.log(`PLUG_TEST_IN_FIX ${name}`);
+        await new Promise(() => setInterval(() => {}, 1000));
+      }
+    },
+  }).then((result) => console.log(JSON.stringify(result, null, 2))).catch((error) => {
     console.error(error);
     process.exitCode = 1;
   });
