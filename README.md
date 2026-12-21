@@ -29,9 +29,14 @@ TARGET_DIR=./target RUNS=10 npm run hunt
 
 ## Durable crew
 
-`npm run crew` runs the hunter and processes each flaky test with placeholder
-`diagnose`, `fix`, and `check` steps; these stubs do not modify code or create
-branches. It writes `runs/report.md` and stores completed Omega step runs in
+`npm run crew` runs the hunter and processes each flaky test with `diagnose`,
+`fix`, and `check` steps. With `OMEGA_MODEL` set, diagnosis and review use the
+`omega run --backend` CLI, which can use Omega's saved OAuth login. An
+unqualified model uses the `openai` backend; `vendor:model` selects a backend.
+Without `OMEGA_MODEL`, diagnosis and review use offline stubs. The fix
+step is also a stub: it does not modify code or create branches, so its empty
+diff is rejected by the reviewer. Model calls send the test contents, failure
+output, and proposed diff to the configured provider. It writes `runs/report.md` and stores completed Omega step runs in
 `runs/workflow-runs.json`. Set `RUNS_DIR` to change that directory and `RUN_ID`
 to select a run (default `nightly`). Reusing an ID reuses completed results;
 choose a new ID for a fresh hunt. Omega encrypts its file store using its store
@@ -41,7 +46,9 @@ Keep that key to resume the stored runs.
 Each step is a separate Omega workflow run, saved after it succeeds. A crash
 between a step's side effect and its store save can repeat that step, so future
 real fix and check implementations must be idempotent. Concurrent executions
-of the same run ID are not coordinated and should be avoided.
+of the same run ID are not coordinated and should be avoided. The reviewer
+fails closed on removed lines and common skip, retry, and timeout additions;
+its model verdict is advisory, not a substitute for human review.
 
 ## Tools used
 
