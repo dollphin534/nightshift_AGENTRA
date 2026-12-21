@@ -7,6 +7,7 @@
   },
   "scripts": {
     "test": "node --test test/",
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "hunt": "node src/hunter.js"
   }
 }
