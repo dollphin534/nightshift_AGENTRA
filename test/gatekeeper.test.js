@@ -1,0 +1,177 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { gatekeeper } from '../src/gatekeeper.js';
+
+const sha = 'a'.repeat(40);
+const other = 'b'.repeat(40);
+const branch = `nightshift/fix-${'f'.repeat(64)}`;
+const pr = (head = sha) => ({ number: 17, state: 'open', head: { ref: branch, sha: head,
+  repo: { full_name: 'acme/repo' } }, base: { ref: 'main', repo: { full_name: 'acme/repo' } } });
+const sonarEntry = (status = 'OK', revision = sha) => ({ key: '17', branch, base: 'main',
+  commit: { sha: revision }, status: { qualityGateStatus: status } });
+
+function fixture({ local = sha, remote = 'git@github.com:acme/repo.git', remoteHead = '', existing = true,
+  sonar = () => [sonarEntry()], heads = [sha], createConflict = false } = {}) {
+  const calls = [];
+  let created = false;
+  let headIndex = 0;
+  let sonarIndex = 0;
+  const git = async (args) => {
+    calls.push(['git', ...args]);
+    if (args[0] === 'rev-parse') return local;
+    if (args[0] === 'remote') return remote;
+    if (args[0] === 'ls-remote') return remoteHead;
+    return '';
+  };
+  const fetch = async (url, init) => {
+    calls.push(['http', String(url), init.method || 'GET', init]);
+    let value;
+    let status = 200;
+    const parsed = new URL(url);
+    if (parsed.hostname === 'sonarcloud.io') value = { pullRequests: sonar(sonarIndex++) };
+    else if (parsed.pathname.endsWith('/pulls') && init.method === 'POST') {
+      created = true;
+      if (createConflict) { status = 422; value = {}; } else value = pr();
+    } else if (parsed.pathname.endsWith('/pulls')) value = existing || created ? [pr()] : [];
+    else value = pr(heads[Math.min(headIndex++, heads.length - 1)]);
+    return { ok: status === 200, status, json: async () => value };
+  };
+  return { calls, args: { branch, commit: sha, owner: 'acme', repo: 'repo', base: 'main',
+    githubToken: 'secret-github', sonarToken: 'secret-sonar', sonarProject: 'project',
+    timeoutMs: 100, pollIntervalMs: 1, git, fetch } };
+}
+
+test('pushes immutable SHA without force, creates PR and verifies matching Sonar entry and final head', async () => {
+  const f = fixture({ existing: false });
+  const output = await gatekeeper(f.args);
+  assert.deepEqual(output, { verdict: 'passed', reason: 'SonarCloud quality gate passed for candidate commit',
+    prUrl: 'https://github.com/acme/repo/pull/17' });
+  assert.deepEqual(f.calls.find((c) => c[1] === 'push'), ['git', 'push', 'origin', `${sha}:refs/heads/${branch}`]);
+  assert.equal(f.calls.filter((c) => c[2] === 'POST').length, 1);
+  assert.equal(f.calls.filter((c) => c[1]?.endsWith('/pulls/17')).length, 2);
+  const sonarCall = f.calls.find((c) => c[1]?.includes('sonarcloud.io'));
+  assert.equal(new URL(sonarCall[1]).searchParams.get('project'), 'project');
+});
+
+test('reuses PR after a crash and reconciles a concurrent creation', async () => {
+  for (const opts of [{ existing: true }, { existing: false, createConflict: true }]) {
+    const f = fixture(opts);
+    assert.equal((await gatekeeper(f.args)).verdict, 'passed');
+    assert.equal(f.calls.filter((c) => c[2] === 'POST').length, opts.existing ? 0 : 1);
+  }
+});
+
+test('does not create a duplicate when an existing PR is closed', async () => {
+  const f = fixture();
+  const fetch = f.args.fetch;
+  f.args.fetch = async (url, init) => {
+    if (new URL(url).pathname.endsWith('/pulls') && !init.method) {
+      return { ok: true, status: 200, json: async () => [{ ...pr(), state: 'closed' }] };
+    }
+    return fetch(url, init);
+  };
+  const result = await gatekeeper(f.args);
+  assert.equal(result.verdict, 'unavailable');
+  assert.equal(result.prUrl, 'https://github.com/acme/repo/pull/17');
+  assert.match(result.reason, /not open/);
+  assert.equal(f.calls.some((call) => call[2] === 'POST'), false);
+});
+
+test('reuses an identical remote branch and refuses a different remote commit', async () => {
+  let f = fixture({ remoteHead: `${sha}\trefs/heads/${branch}` });
+  assert.equal((await gatekeeper(f.args)).verdict, 'passed');
+  assert.equal(f.calls.some((c) => c[1] === 'push'), false);
+  f = fixture({ remoteHead: `${other}\trefs/heads/${branch}` });
+  const result = await gatekeeper(f.args);
+  assert.equal(result.verdict, 'failed');
+  assert.match(result.reason, /Remote candidate branch/);
+  assert.equal(f.calls.some((c) => c[1] === 'push'), false);
+});
+
+test('fails closed on local mismatch, wrong remote, changed head and failing gate', async () => {
+  for (const opts of [{ local: other }, { remote: 'https://github.com/other/repo.git' },
+    { heads: [other] }, { heads: [sha, other] }, { sonar: () => [sonarEntry('ERROR')] },
+    { sonar: () => [sonarEntry('WARN')] }]) {
+    const f = fixture(opts);
+    assert.equal((await gatekeeper(f.args)).verdict, 'failed');
+    if (opts.local || opts.remote) assert.equal(f.calls.some((c) => c[1] === 'push'), false);
+  }
+});
+
+test('does not accept main, wrong PR, stale revision or incomplete Sonar data', async () => {
+  for (const entry of [sonarEntry('OK', other), { ...sonarEntry(), key: '18' },
+    { ...sonarEntry(), branch: 'main' }, { ...sonarEntry(), commit: undefined },
+    { ...sonarEntry(), status: undefined }]) {
+    const f = fixture({ sonar: () => [entry] });
+    f.args.timeoutMs = 15;
+    const output = await gatekeeper(f.args);
+    assert.equal(output.verdict, 'timed_out');
+    assert.equal(f.calls.filter((c) => c[1]?.includes('sonarcloud.io')).every((c) => c[1].includes('/api/project_pull_requests/list?')), true);
+  }
+});
+
+test('waits for candidate analysis and rejects unavailable quality gates', async () => {
+  let f = fixture({ sonar: (i) => [sonarEntry(i ? 'OK' : 'PENDING', i ? sha : other)] });
+  assert.equal((await gatekeeper(f.args)).verdict, 'passed');
+  f = fixture({ sonar: () => [sonarEntry('NONE')] });
+  assert.equal((await gatekeeper(f.args)).verdict, 'unavailable');
+  f = fixture({ sonar: () => [sonarEntry(), sonarEntry()] });
+  assert.equal((await gatekeeper(f.args)).verdict, 'unavailable');
+});
+
+test('bounds stuck operations and does not leak errors or secrets', async () => {
+  const f = fixture();
+  f.args.timeoutMs = 15;
+  f.args.git = () => new Promise(() => {});
+  assert.equal((await gatekeeper(f.args)).verdict, 'timed_out');
+  f.args.git = async () => { throw new Error('secret-github secret-sonar'); };
+  const output = await gatekeeper(f.args);
+  assert.equal(output.verdict, 'unavailable');
+  assert.doesNotMatch(JSON.stringify(output), /secret/);
+  f.args.commit = 'main';
+  assert.equal((await gatekeeper(f.args)).verdict, 'unavailable');
+  f.args.commit = sha;
+  f.args.branch = 'main';
+  assert.equal((await gatekeeper(f.args)).verdict, 'unavailable');
+});
+
+test('HTTPS git push receives the token via a scoped environment header, never argv', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'gate-git-'));
+  const oldPath = process.env.PATH;
+  const oldLog = process.env.GATE_TEST_LOG;
+  const oldSha = process.env.GATE_TEST_SHA;
+  t.after(async () => {
+    process.env.PATH = oldPath;
+    if (oldLog === undefined) delete process.env.GATE_TEST_LOG; else process.env.GATE_TEST_LOG = oldLog;
+    if (oldSha === undefined) delete process.env.GATE_TEST_SHA; else process.env.GATE_TEST_SHA = oldSha;
+    await rm(dir, { recursive: true, force: true });
+  });
+  await writeFile(path.join(dir, 'git'), `#!/usr/bin/env node\nconst fs = require('node:fs');\nconst args = process.argv.slice(2);\nif (args[0] === 'push') fs.writeFileSync(process.env.GATE_TEST_LOG, JSON.stringify({args, key: process.env.GIT_CONFIG_KEY_0, value: process.env.GIT_CONFIG_VALUE_0}));\nif (args[0] === 'rev-parse') console.log(process.env.GATE_TEST_SHA);\nif (args[0] === 'remote') console.log('https://github.com/acme/repo.git');\n`, { mode: 0o700 });
+  process.env.PATH = `${dir}${path.delimiter}${oldPath}`;
+  process.env.GATE_TEST_LOG = path.join(dir, 'git.json');
+  process.env.GATE_TEST_SHA = sha;
+  const f = fixture();
+  delete f.args.git;
+  f.args.timeoutMs = 5000;
+  assert.equal((await gatekeeper(f.args)).verdict, 'passed');
+  const logged = JSON.parse(await readFile(process.env.GATE_TEST_LOG, 'utf8'));
+  assert.equal(logged.key, 'http.https://github.com/.extraheader');
+  assert.equal(logged.value, 'Authorization: Bearer secret-github');
+  assert.doesNotMatch(JSON.stringify(logged.args), /secret-github/);
+});
+
+test('a late operation cannot continue to push after timeout', async () => {
+  const f = fixture();
+  const original = f.args.git;
+  f.args.timeoutMs = 10;
+  f.args.git = async (args, options) => {
+    if (args[0] === 'check-ref-format') await new Promise((resolve) => setTimeout(resolve, 25));
+    return original(args, options);
+  };
+  assert.equal((await gatekeeper(f.args)).verdict, 'timed_out');
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.equal(f.calls.some((c) => c[1] === 'push'), false);
+});

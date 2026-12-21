@@ -120,11 +120,11 @@ test('validates absolute paths and symlink escapes; reports subprocess failures'
   assert.equal(invalidRuns.ok, false);
   assert.match(invalidRuns.notes, /runsDir must be outside/);
   process.env.FAKE_FAIL = '1';
-  const failed = await runFixer({ ...f.options, finding: { file: path.join(f.target, 'race.test.js') }, timeout: 1234 });
+  const failed = await runFixer({ ...f.options, finding: { file: path.join(f.target, 'race.test.js') }, timeout: 12345 });
   assert.equal(failed.ok, false);
   assert.match(failed.notes, /fake failure/);
   const call = JSON.parse(await readFile(process.env.FAKE_LOG, 'utf8'));
-  assert.deepEqual(call.args.slice(2), ['--timeout', '2']);
+  assert.deepEqual(call.args.slice(2), ['--timeout', '13']);
   delete process.env.FAKE_FAIL;
   process.env.FAKE_HANG = '1';
   const timedOut = await runFixer({ ...f.options, attempt: 9, timeout: 100 });

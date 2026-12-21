@@ -8,6 +8,7 @@ import { createAgents } from './agents.js';
 import { proveFix } from './proof.js';
 import { runFixer } from './fixer.js';
 import { guardFix as defaultGuardFix } from './guard.js';
+import { gatekeeper } from './gatekeeper.js';
 
 function stepKey(runId, name, identity = '') {
   const digest = createHash('sha256').update(JSON.stringify([runId, name, identity])).digest('hex');
@@ -28,7 +29,8 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
   pauseSeconds = process.env.CYCLE_PAUSE_SECONDS ?? 120, huntTests = hunt,
   onStep = () => {}, onSkip = () => {}, onStepStart = () => {}, agents = createAgents(),
   fixTest = runFixer, guardFix = defaultGuardFix,
-  prove = proveFix, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  prove = proveFix, runGate = gatekeeper, sonarRequired = process.env.SONAR_GATE_REQUIRED !== 'false',
+  now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
   if (typeof runId !== 'string' || !runId.trim()) throw new Error('RUN_ID must not be empty');
   maxHours = setting(maxHours, 'MAX_HOURS');
@@ -90,7 +92,7 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
     const text = `# Night Shift report\n\nRun: ${runId}\nCycles: ${state.cycles}\nRestarts: ${restarts}\nFinal: ${final}\n\n` +
       `## Wins\n\n\`\`\`json\n${JSON.stringify(wins, null, 2)}\n\`\`\`\n\n` +
       `## Failures, diagnoses, reviews and guards\n\n\`\`\`json\n${JSON.stringify(failures, null, 2)}\n\`\`\`\n\n` +
-      `## Sonar gate\n\nnot available\n`;
+      `## Sonar gate\n\n\`\`\`json\n${JSON.stringify(state.results.map(({ finding, sonar }) => ({ test: finding.test, ...sonar })), null, 2)}\n\`\`\`\n`;
     await writeFile(reportPath, text);
   }
 
@@ -141,11 +143,24 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
             try { proof = await prove({ test: finding, branch: guard.commit || fix.branch, runs: 20 }); }
             catch (error) { proof = { runs: 0, failures: 0, error: error.message }; }
           }
-          return { guard, reviewer, proof, sonar: 'not available',
+          return { guard, reviewer, proof,
             kept: Boolean(fix.ok && fix.branch && guard.ok && reviewer.verdict === 'approve' && proof.runs > 0 && proof.failures === 0) };
         });
-        state.attempts[identity] = { count: previous.count + 1, kept: check.kept };
-        state.results.push({ cycle, attempt: previous.count + 1, finding, diagnosis, fix, ...check });
+        let sonar = { verdict: 'not_run', reason: 'Local checks did not pass.', prUrl: null };
+        if (check.kept) {
+          // Keep gate checkpoints separate so adding this step does not renumber
+          // any of the previously saved hunt, fix, or check steps.
+          sonar = await step(`cycle:${cycle}:gate:${finding.test}`, identity, async () => {
+            if (!check.guard.commit) return { verdict: 'unavailable', reason: 'Guard did not provide a verified commit.', prUrl: null };
+            try { return await runGate({ branch: fix.branch, commit: check.guard.commit, test: finding.test,
+              cwd: path.resolve(process.env.TARGET_DIR || './target') }); }
+            catch { return { verdict: 'unavailable', reason: 'Gatekeeper failed.', prUrl: null }; }
+          });
+        }
+        const kept = check.kept && (sonar.verdict === 'passed' ||
+          (!sonarRequired && ['unavailable', 'timed_out', 'pending'].includes(sonar.verdict)));
+        state.attempts[identity] = { count: previous.count + 1, kept };
+        state.results.push({ cycle, attempt: previous.count + 1, finding, diagnosis, fix, ...check, sonar, kept });
       }
       state.cycles = cycle;
       await cycleStep('report', '', async () => { await report(); return { path: reportPath }; });

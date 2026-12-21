@@ -63,5 +63,74 @@ the committed diff and screens for common unsafe changes; the reviewer sees
 that verified diff and proof reruns the verified commit. The guard is heuristic,
 not a semantic proof, and neither it nor the model replaces human review.
 
+## PR quality gate
+
+After local guard, reviewer and proof checks pass, the crew pushes the verified
+candidate commit (never force-pushing) and creates or reuses an open PR; it
+never merges it. Configure the following in the ignored `.env` or environment:
+
+```text
+GITHUB_OWNER=dollphin534
+GITHUB_REPO=nightshift_AGENTRA
+GITHUB_BASE=main
+GITHUB_TOKEN=<GitHub token>
+SONAR_TOKEN=<SonarCloud token>
+SONAR_PROJECT_KEY=dollphin534_nightshift_AGENTRA
+SONAR_GATE_REQUIRED=true
+GATEKEEPER_TIMEOUT_MS=300000
+GATEKEEPER_POLL_INTERVAL_MS=5000
+```
+
+Use a GitHub token with repository contents write and pull requests read/write,
+and a SonarCloud token with Browse access to the project. The `origin` push URL
+must be the matching `github.com` repository, and the branch must match the
+fixer's `nightshift/fix-...` naming scheme. An existing remote branch must
+already point to the verified commit; the gatekeeper will not advance it. The remote is read from the Git
+repository containing `TARGET_DIR`. HTTPS push uses the GitHub token,
+while SSH push needs a separately configured SSH identity. Configure SonarCloud
+PR analysis or your existing CI to analyze PRs; this code only waits for its
+result. The gate requires the SonarCloud PR entry's analyzed commit to match the
+verified candidate and checks the GitHub PR head again before accepting `OK`.
+Missing data, stale analysis, errors and timeouts never count as a pass.
+
+`SONAR_GATE_REQUIRED` defaults to `true`: only a passing gate keeps a fix. Set
+it explicitly to `false` to keep a locally proven fix when the gate is
+unavailable, pending or times out; an explicitly failed gate still rejects it.
+A closed existing PR is not recreated automatically. Each report includes the
+PR URL, verdict and reason. The gate uses the saved
+login-independent tokens; never commit `.env` or put credentials in URLs.
+To test locally without creating a PR or using AI credits, run:
+
+```sh
+OMEGA_MODEL= npm test
+OMEGA_MODEL= node scripts/pull-the-plug.js
+```
+
+For an actual integration check, first configure and enable an existing
+SonarCloud PR analysis or CI job for this project. This repository currently
+contains no CI workflow to launch analysis. Choose a disposable candidate that
+has already passed guard, reviewer and proof, and use its verified commit SHA.
+The following command **pushes that branch and may create a PR**; it never
+merges the PR. Set the two placeholders without putting credentials in them:
+
+```sh
+CANDIDATE_BRANCH='nightshift/fix-<candidate-id>' \
+CANDIDATE_COMMIT='<verified-40-character-sha>' \
+node --env-file=.env --input-type=module <<'EOF'
+import { gatekeeper } from './src/gatekeeper.js';
+const result = await gatekeeper({
+  branch: process.env.CANDIDATE_BRANCH,
+  commit: process.env.CANDIDATE_COMMIT,
+  cwd: process.env.TARGET_DIR || './target',
+});
+console.log(JSON.stringify(result, null, 2));
+if (result.verdict !== 'passed') process.exitCode = 1;
+EOF
+```
+
+Confirm the reported PR URL and its head SHA in GitHub, and confirm the matching
+PR analysis and commit in SonarCloud. Missing or stale PR analysis times out;
+it is never replaced by the main-branch result.
+
 ## Tools used
 
