@@ -1,3 +1,3 @@
 import { main } from './workflow.js';
 
-main();
+await main();

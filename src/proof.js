@@ -38,6 +38,8 @@ export async function proveFix({ test, branch, runs = 20 } = {}) {
   let addAttempted = false;
   let added = false;
   let failure;
+  let failed = false;
+  let proof;
   try {
     addAttempted = true;
     const add = await command('git', ['worktree', 'add', '--detach', '--', worktree, branch], target);
@@ -59,23 +61,28 @@ export async function proveFix({ test, branch, runs = 20 } = {}) {
       if (result.status !== 0 && outcomes.every((outcome) => outcome.passed)) throw new Error('Test runner failed outside selected test');
       if (outcomes.some((outcome) => !outcome.passed)) failures++;
     }
-    return { runs, failures };
+    proof = { runs, failures };
   } catch (error) {
-    failure = error;
-    throw error;
-  } finally {
-    let cleanupError;
-    if (addAttempted) {
-      try {
-        const remove = await command('git', ['worktree', 'remove', '--force', '--', worktree], target);
-        if (added && remove.status !== 0) throw new Error(`Could not remove proof worktree: ${remove.stderr || remove.signal || remove.status}`);
-      } catch (error) { if (added) cleanupError = error; }
-    }
-    try { await rm(directory, { recursive: true, force: true }); }
-    catch (error) { cleanupError = cleanupError ? new AggregateError([cleanupError, error], 'Proof cleanup failed') : error; }
-    if (cleanupError) {
-      if (failure) throw new AggregateError([failure, cleanupError], 'Proof and cleanup failed');
-      throw cleanupError;
+    failed = true;
+    failure = error instanceof Error ? error : new Error('Proof failed', { cause: error });
+  }
+
+  let cleanupError;
+  if (addAttempted) {
+    try {
+      const remove = await command('git', ['worktree', 'remove', '--force', '--', worktree], target);
+      if (added && remove.status !== 0) cleanupError = new Error(`Could not remove proof worktree: ${remove.stderr || remove.signal || remove.status}`);
+    } catch (error) {
+      if (added) cleanupError = error instanceof Error ? error : new Error('Worktree removal failed', { cause: error });
     }
   }
+  try { await rm(directory, { recursive: true, force: true }); }
+  catch (error) {
+    const removalError = error instanceof Error ? error : new Error('Scratch removal failed', { cause: error });
+    cleanupError = cleanupError ? new AggregateError([cleanupError, removalError], 'Proof cleanup failed') : removalError;
+  }
+  if (failed && cleanupError) throw new AggregateError([failure, cleanupError], 'Proof and cleanup failed');
+  if (cleanupError) throw cleanupError;
+  if (failed) throw failure;
+  return proof;
 }

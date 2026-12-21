@@ -53,6 +53,16 @@ test('retains a reviewer rejection and its reason for an empty diff', async () =
     { test: 'race', verdict: 'reject', ok: false, notes: 'No fix was supplied.' });
 });
 
+test('review accepts plain and fenced JSON without pathological whitespace backtracking', async () => {
+  const json = '{"verdict":"reject","reason":"No fix."}';
+  for (const text of [json, `\`\`\`json\n${json}\n\`\`\``, `\`\`\`\n${json}\n\`\`\``, `${json} \n\`\`\``]) {
+    const agents = createAgents({ model: 'example', ask: async () => text });
+    assert.equal((await agents.review({ test: 'x', diff: '' })).notes, 'No fix.');
+  }
+  const agents = createAgents({ model: 'example', ask: async () => ' '.repeat(200_000) + 'not JSON' });
+  await assert.rejects(agents.review({ test: 'x', diff: '' }), /invalid JSON/);
+});
+
 test('review rejects malformed model responses', async () => {
   const agents = createAgents({ model: 'example', ask: async () => 'not JSON' });
   await assert.rejects(agents.review({ test: 'x', diff: '+const x = 1;' }), /invalid JSON/);

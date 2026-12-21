@@ -29,7 +29,7 @@ const env = { ...process.env, RUN_ID: `plug-${randomUUID()}`,
 
 function run(first) {
   return new Promise((resolve, reject) => {
-    const child = spawn('npm', ['run', 'crew'], { env: { ...env,
+    const child = spawn(process.execPath, ['--env-file-if-exists=.env', 'src/workflow.js'], { env: { ...env,
       NIGHTSHIFT_PLUG_TEST: first ? '1' : '0' }, detached: true,
     stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';

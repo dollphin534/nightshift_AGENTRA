@@ -49,3 +49,35 @@ test.skip('skipped', () => {});
   await assert.rejects(proveFix({ test: 'broken', branch: 'missing', runs: 1 }), /Could not create/);
   assert.equal(git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((s) => s.startsWith('worktree ')).length, 1);
 });
+
+test('proof preserves both a test failure and a cleanup failure', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'proof-cleanup-'));
+  const repo = path.join(root, 'repo');
+  const bin = path.join(root, 'bin');
+  await mkdir(repo);
+  await mkdir(bin);
+  git(repo, 'init', '-q');
+  await writeFile(path.join(repo, 'fixture.test.cjs'), "require('node:test')('existing', () => {});\n");
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'fixture');
+  git(repo, 'branch', 'candidate');
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  await writeFile(path.join(bin, 'git'), `#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = remove ]; then echo cleanup-failed >&2; exit 1; fi\nexec "$REAL_GIT" "$@"\n`, { mode: 0o700 });
+  const previous = { PATH: process.env.PATH, TARGET_DIR: process.env.TARGET_DIR, REAL_GIT: process.env.REAL_GIT };
+  process.env.PATH = `${bin}${path.delimiter}${previous.PATH}`;
+  process.env.TARGET_DIR = repo;
+  process.env.REAL_GIT = realGit;
+  t.after(async () => {
+    for (const key of Object.keys(previous)) {
+      if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  await assert.rejects(proveFix({ test: 'missing', branch: 'candidate', runs: 1 }), (error) => {
+    assert.ok(error instanceof AggregateError);
+    assert.match(error.errors[0].message, /No result for test/);
+    assert.match(error.errors[1].message, /cleanup-failed/);
+    return true;
+  });
+  await assert.rejects(proveFix({ test: 'existing', branch: 'candidate', runs: 1 }), /cleanup-failed/);
+});
