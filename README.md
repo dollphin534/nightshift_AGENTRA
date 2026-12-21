@@ -13,6 +13,7 @@ npm install
 npm test
 npm start
 npm run hunt
+npm run crew
 ```
 
 The hunter runs the Node test suite in `./target` 20 times and prints JSON
@@ -25,6 +26,22 @@ integer to change the run count, and `LOG_FILE` to change the default log path
 ```sh
 TARGET_DIR=./target RUNS=10 npm run hunt
 ```
+
+## Durable crew
+
+`npm run crew` runs the hunter and processes each flaky test with placeholder
+`diagnose`, `fix`, and `check` steps; these stubs do not modify code or create
+branches. It writes `runs/report.md` and stores completed Omega step runs in
+`runs/workflow-runs.json`. Set `RUNS_DIR` to change that directory and `RUN_ID`
+to select a run (default `nightly`). Reusing an ID reuses completed results;
+choose a new ID for a fresh hunt. Omega encrypts its file store using its store
+key (by default under `~/.omega`; `OMEGA_HOME` can select another location).
+Keep that key to resume the stored runs.
+
+Each step is a separate Omega workflow run, saved after it succeeds. A crash
+between a step's side effect and its store save can repeat that step, so future
+real fix and check implementations must be idempotent. Concurrent executions
+of the same run ID are not coordinated and should be avoided.
 
 ## Tools used
 
