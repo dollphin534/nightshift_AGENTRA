@@ -124,6 +124,35 @@ test('guard accepts selecting an intact ordering but rejects weakened variations
     (text) => text.replace("t.test('task', task)", "t.test('task', { timeout: 60000 }, task)"));
 });
 
+test('guard preserves setup whitespace rules and rejects long near-matches', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'guard-whitespace-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = path.join(root, 'target');
+  const file = path.join(target, 'test', 'setup.test.js');
+  await mkdir(path.dirname(file), { recursive: true });
+  git(root, 'init', '-q');
+  const valid = ['const a = Date.now()  ;', 'let b = Math.random() \t', 'var c = Date.now();   '];
+  const nearMatch = `const d = Date.now()${' '.repeat(20_000)}!`;
+  const initial = [...valid, nearMatch].join('\n') + '\n';
+  await writeFile(file, initial);
+  git(root, 'add', '.'); git(root, 'commit', '-qm', 'base');
+  const base = git(root, 'rev-parse', 'HEAD');
+  git(root, 'branch', 'candidate');
+  async function check(contents, expected) {
+    git(root, 'checkout', '-q', '--detach', base);
+    git(root, 'branch', '-f', 'candidate', base);
+    git(root, 'checkout', '-q', 'candidate');
+    await writeFile(file, contents);
+    git(root, 'add', '.'); git(root, 'commit', '-qm', 'candidate');
+    git(root, 'checkout', '-q', '--detach', base);
+    const result = await guardFix({ finding: { file }, fix: { branch: 'candidate' }, targetDir: target });
+    assert.equal(result.ok, expected, result.notes);
+    if (!expected) assert.match(result.notes, /Unrecognized removed test code/);
+  }
+  await check(['const a = 1;', 'let b = 1;', 'var c = 1;', nearMatch].join('\n') + '\n', true);
+  await check([...valid, 'const d = 1;'].join('\n') + '\n', false);
+});
+
 test('guard rejects candidate branches not directly based on HEAD', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'guard-base-'));
   t.after(() => rm(root, { recursive: true, force: true }));

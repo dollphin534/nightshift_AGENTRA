@@ -38,7 +38,8 @@ function fixedOrdering(removed, added) {
   const second = list(before[4]);
   const chosen = list(after[3]);
   const same = (a, b) => a.length === b.length && a.every((item, i) => item === b[i]);
-  return same([...first].sort(), [...second].sort()) && (same(first, chosen) || same(second, chosen));
+  const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+  return same([...first].sort(compare), [...second].sort(compare)) && (same(first, chosen) || same(second, chosen));
 }
 
 // Deliberately conservative: this is a heuristic screen, not semantic proof.
@@ -60,7 +61,7 @@ function suspicious(patch, testFile) {
     if (/\b(?:assert(?:ion)?|expect|should|verify|snapshot|throws|rejects|fail)\b|\b(?:test|it|describe|suite)\s*(?:\.|\()/i.test(deletions)) return 'Removed or changed test or assertion';
     if (/\b(?:return|throw|if|else|switch|case|for|while|catch)\b/.test(deletions) || /\breturn\s*(?:;|$)/m.test(additions)) return 'Test control flow changed';
     // Only narrowly recognizable nondeterministic setup lines are replaceable.
-    if (!fixedOrdering(removed, added) && removed.some((line) => line.trim() && !/^\s*(?:const|let|var)\s+\w+\s*=\s*(?:Date\.now\(\)|Math\.random\(\))\s*;?\s*$/.test(line))) return 'Unrecognized removed test code';
+    if (!fixedOrdering(removed, added) && removed.some((line) => line.trim() && !/^\s*(?:const|let|var)\s+\w+\s*=\s*(?:Date\.now\(\)|Math\.random\(\))\s*(?:;\s*)?$/.test(line))) return 'Unrecognized removed test code';
   }
   return null;
 }
