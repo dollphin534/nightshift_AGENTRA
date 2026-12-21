@@ -47,6 +47,10 @@ function suspicious(patch, testFile) {
   const added = lines.filter((line) => line.startsWith('+') && !line.startsWith('+++')).map((line) => line.slice(1));
   const removed = lines.filter((line) => line.startsWith('-') && !line.startsWith('---')).map((line) => line.slice(1));
   const additions = added.join('\n');
+  // Restrict operand recognition to simple identifiers and literals on one line.
+  // This is a bounded heuristic, not a JavaScript expression parser.
+  const identicalAssertion = /\bassert\.(?:equal|strictEqual)[ \t]*\([ \t]*([A-Za-z_$][\w$]{0,127}|[0-9]{1,128}|"[^"\r\n\\]{0,128}"|'[^'\r\n\\]{0,128}')[ \t]*,[ \t]*\1[ \t]*[,)]/;
+  if (added.some((line) => /\bassert\.ok[ \t]*\([ \t]*true[ \t]*[,)]/.test(line) || identicalAssertion.test(line))) return 'Potentially weakened assertion';
   if (/\b(?:test|it|describe|suite)\s*\.\s*(?:skip|todo|only)\b|\.\s*(?:skip|todo)\s*\(|\b(?:x(?:test|it|describe)|f(?:test|it|describe))\s*\(|\b(?:skip|todo)\s*:\s*(?!false\b)|\{\s*(?:skip|todo)\s*[,}]/i.test(additions)) return 'Skipped, focused or TODO tests';
   if (/\b(?:retries?|retrying|reruns?|repeatEach|flakyRetry)\b|\.retry\s*\(/i.test(additions)) return 'Retry or rerun workaround';
   if (/\b(?:timeout\w*|testTimeout\w*|setTimeout)\s*(?:\(|:|=)|\b(?:delay|sleep|wait)\s*\(\s*\d|\.setTimeout\s*\(/i.test(additions)) return 'Timeout change requires review';

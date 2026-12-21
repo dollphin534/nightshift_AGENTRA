@@ -54,6 +54,12 @@ test('guard checks the actual single-commit branch in an isolated repository', a
   await rejected(() => writeFile(testFile, initial.replace('assert.equal(now, 1);', 'for (let i = 0; i < 3; i++) assert.equal(now, 1);')), /Retry|loop/);
   await rejected(() => writeFile(testFile, initial.replace('assert.equal(now, 1);', 'assert.ok(true);')), /assertion/);
   await rejected(() => writeFile(testFile, initial.replace('assert.equal(now, 1);', '')), /assertion/);
+  // Additions must be screened independently of assertion removals.
+  for (const assertion of ['assert.ok(true);', 'assert.ok( true, "message" );', 'assert.equal(now, now);', 'assert.strictEqual(42, 42, "message");', 'assert.equal("same", "same");']) {
+    await rejected(() => writeFile(testFile, initial + assertion + '\n'), /weakened assertion/);
+  }
+  await candidate(() => writeFile(testFile, initial.replace('const now = Date.now();', 'const now = 1;') + 'assert.strictEqual(now, 1);\n'));
+  assert.equal((await run()).ok, true, 'distinct operands and deterministic setup should pass');
   await rejected(() => writeFile(path.join(target, 'app.js'), 'export const retries = 3;\n'), /Retry/);
   await rejected(() => writeFile(testFile, initial + 'test("slow", { timeout: 50000 }, () => {});\n'), /Timeout/);
   await rejected(() => writeFile(path.join(target, 'app.js'), 'const TIMEOUT_MS = 50000;\n'), /Timeout/);
