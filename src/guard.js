@@ -23,6 +23,24 @@ function isTestFile(file, findingFile, target) {
     /(?:^|[._-])(?:test|spec)\.[^/]+$/i.test(normalized);
 }
 
+// Recognize only a direct selection of one unchanged permutation of identifiers.
+// Calls, property access, unequal arrays, and additional edits stay rejected.
+function fixedOrdering(removed, added) {
+  if (removed.length !== 1 || added.length !== 1) return false;
+  const ids = '[A-Za-z_$][\\w$]*(?:\\s*,\\s*[A-Za-z_$][\\w$]*)*';
+  const random = new RegExp(`^\\s*(const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*Math\\.random\\(\\)\\s*<\\s*(?:0(?:\\.\\d+)?|1(?:\\.0+)?)\\s*\\?\\s*\\[(${ids})\\]\\s*:\\s*\\[(${ids})\\]\\s*;?\\s*$`);
+  const fixed = new RegExp(`^\\s*(const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*\\[(${ids})\\]\\s*;?\\s*$`);
+  const before = random.exec(removed[0]);
+  const after = fixed.exec(added[0]);
+  if (!before || !after || before[1] !== after[1] || before[2] !== after[2]) return false;
+  const list = (text) => text.split(',').map((item) => item.trim());
+  const first = list(before[3]);
+  const second = list(before[4]);
+  const chosen = list(after[3]);
+  const same = (a, b) => a.length === b.length && a.every((item, i) => item === b[i]);
+  return same([...first].sort(), [...second].sort()) && (same(first, chosen) || same(second, chosen));
+}
+
 // Deliberately conservative: this is a heuristic screen, not semantic proof.
 function suspicious(patch, testFile) {
   const lines = patch.split('\n');
@@ -38,7 +56,7 @@ function suspicious(patch, testFile) {
     if (/\b(?:assert(?:ion)?|expect|should|verify|snapshot|throws|rejects|fail)\b|\b(?:test|it|describe|suite)\s*(?:\.|\()/i.test(deletions)) return 'Removed or changed test or assertion';
     if (/\b(?:return|throw|if|else|switch|case|for|while|catch)\b/.test(deletions) || /\breturn\s*(?:;|$)/m.test(additions)) return 'Test control flow changed';
     // Only narrowly recognizable nondeterministic setup lines are replaceable.
-    if (removed.some((line) => line.trim() && !/^\s*(?:const|let|var)\s+\w+\s*=\s*(?:Date\.now\(\)|Math\.random\(\))\s*;?\s*$/.test(line))) return 'Unrecognized removed test code';
+    if (!fixedOrdering(removed, added) && removed.some((line) => line.trim() && !/^\s*(?:const|let|var)\s+\w+\s*=\s*(?:Date\.now\(\)|Math\.random\(\))\s*;?\s*$/.test(line))) return 'Unrecognized removed test code';
   }
   return null;
 }

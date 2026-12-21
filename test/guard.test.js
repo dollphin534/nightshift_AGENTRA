@@ -79,6 +79,45 @@ test('guard checks the actual single-commit branch in an isolated repository', a
   assert.equal((await run({ branch: '-bad' })).ok, false);
 });
 
+test('guard accepts selecting an intact ordering but rejects weakened variations', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'guard-order-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = path.join(root, 'target');
+  const file = path.join(target, 'test', 'ordering.test.js');
+  await mkdir(path.dirname(file), { recursive: true });
+  git(root, 'init', '-q');
+  const random = '  const tasks = Math.random() < 0.5 ? [prepare, verifyStep] : [verifyStep, prepare];';
+  const initial = `test('ordering', async (t) => {\n  const prepare = () => {};\n  const verifyStep = () => assert.equal(true, true);\n${random}\n  for (const task of tasks) await t.test('task', task);\n});\n`;
+  await writeFile(file, initial);
+  git(root, 'add', '.'); git(root, 'commit', '-qm', 'base');
+  const base = git(root, 'rev-parse', 'HEAD');
+  git(root, 'branch', 'candidate');
+  async function check(replacement, expected, extra = (text) => text) {
+    git(root, 'checkout', '-q', '--detach', base);
+    git(root, 'branch', '-f', 'candidate', base);
+    git(root, 'checkout', '-q', 'candidate');
+    await writeFile(file, extra(initial.replace(random, replacement)));
+    git(root, 'add', '.'); git(root, 'commit', '-qm', 'candidate');
+    git(root, 'checkout', '-q', '--detach', base);
+    const result = await guardFix({ finding: { file }, fix: { branch: 'candidate' }, targetDir: target });
+    assert.equal(result.ok, expected, result.notes);
+  }
+  await check('  const tasks = [prepare, verifyStep];', true);
+  await check('  const tasks = [verifyStep, prepare];', true);
+  await check('  const tasks = [prepare];', false);
+  await check('  const tasks = [prepare, prepare];', false);
+  await check('  const tasks = [prepare, verifyStep, unknown];', false);
+  await check('  let tasks = [prepare, verifyStep];', false);
+  await check('  const tasks = [prepare, verifyStep];', false,
+    (text) => text.replace('assert.equal(true, true)', 'assert.ok(true)'));
+  await check('  const tasks = [prepare, verifyStep];', false,
+    (text) => text.replace("t.test('task', task)", "t.test.skip('task', task)"));
+  await check('  const tasks = [prepare, verifyStep];', false,
+    (text) => text.replace("t.test('task', task)", "retry(() => t.test('task', task))"));
+  await check('  const tasks = [prepare, verifyStep];', false,
+    (text) => text.replace("t.test('task', task)", "t.test('task', { timeout: 60000 }, task)"));
+});
+
 test('guard rejects candidate branches not directly based on HEAD', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'guard-base-'));
   t.after(() => rm(root, { recursive: true, force: true }));
