@@ -8,6 +8,11 @@
   "scripts": {
     "test": "node --test test/",
     "start": "node src/index.js",
-    "hunt": "node src/hunter.js"
+    "hunt": "node src/hunter.js",
+    "crew": "node src/workflow.js"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "^1.9.0",
+    "@future-agi/omega-sdk": "^1.9.0"
   }
 }
