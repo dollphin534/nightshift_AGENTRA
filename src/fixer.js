@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { runGuard } from './guard.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -151,6 +152,16 @@ Do not create files outside the target directory.`;
       throw new Error('Tirion completed but produced no changes');
     }
 
+    // Inspect Tirion's changes before running or accepting the fix.
+    const guardResult = runGuard({ diff });
+    result.guard = guardResult;
+
+    if (!guardResult.ok) {
+      result.ok = false;
+      result.notes = 'Guard rejected the proposed changes.';
+      return result;
+    }
+
     // Run only the requested test first.
     const escapedName = testName.replace(
       /[.*+?^${}()|[\]\\]/g,
@@ -197,7 +208,7 @@ Do not create files outside the target directory.`;
         error.stderr || error.stdout || error.message;
     }
 
-    result.ok = result.targetedTestsPassed;
+    result.ok = result.targetedTestsPassed && result.fullTestsPassed;
 
     if (result.ok && result.fullTestsPassed) {
       result.notes = 'Targeted test and full test suite passed.';
