@@ -82,6 +82,11 @@ test('does not overwrite a colliding ref and separates attempts and runs', async
   assert.equal(second.ok, true, second.notes);
   assert.notEqual(second.branch, first.branch);
   assert.equal(git(f.repo, 'rev-parse', first.branch), head);
+  process.env.FAKE_FAIL = '1';
+  const recovered = await runFixer(f.options);
+  assert.equal(recovered.ok, true, recovered.notes);
+  assert.equal(recovered.branch, second.branch);
+  delete process.env.FAKE_FAIL;
   const third = await runFixer({ ...f.options, attempt: 2 });
   assert.equal(third.ok, true, third.notes);
   assert.notEqual(third.branch, second.branch);

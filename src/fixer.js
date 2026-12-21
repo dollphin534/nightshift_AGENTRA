@@ -38,7 +38,7 @@ async function saveDiff(repo, branch, diffPath) {
 // A commit marker and its parent identify completed work even if the process died
 // between committing and saving its result. Never reset or remove existing refs.
 async function completedBranch(repo, prefix, base, marker) {
-  const { stdout } = await git(repo, ['for-each-ref', '--format=%(refname:short)', `refs/heads/${prefix}`]);
+  const { stdout } = await git(repo, ['for-each-ref', '--format=%(refname:short)', `refs/heads/${prefix}*`]);
   for (const branch of stdout.split('\n').filter(Boolean)) {
     if (branch !== prefix && !branch.startsWith(`${prefix}-`)) continue;
     const { stdout: details } = await git(repo, ['show', '-s', '--format=%P%n%B', branch]);
