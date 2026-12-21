@@ -22,7 +22,8 @@ fs.writeFileSync(file, String(count + 1));
 test('alternating fixture', () => assert.equal(count % 2, 0));
 `);
 const env = { ...process.env, RUN_ID: `plug-${randomUUID()}`,
-  RUNS_DIR: path.join(root, 'runs'), TARGET_DIR: target, RUNS: '2',
+  RUNS_DIR: path.join(root, 'runs'), TARGET_DIR: target, OMEGA_MODEL: '',
+  MAX_CYCLES: '1', CYCLE_PAUSE_SECONDS: '0',
   LOG_FILE: path.join(root, 'runs', 'hunt.log'), OMEGA_HOME: path.join(root, 'omega'),
   PLUG_COUNTER: path.join(root, 'counter') };
 
@@ -62,8 +63,8 @@ try {
   await run(true);
   const output = await run(false);
   const skipped = output.split(/\r?\n/).filter((line) => line.startsWith('SKIPPED '));
-  if (!skipped.includes('SKIPPED hunt') || !skipped.includes('SKIPPED diagnose:alternating fixture') ||
-      skipped.some((line) => line.startsWith('SKIPPED fix:'))) {
+  if (!skipped.some((line) => line.includes(':hunt')) || !skipped.some((line) => line.includes(':diagnose:alternating fixture')) ||
+      skipped.some((line) => line.includes(':fix:alternating fixture'))) {
     throw new Error(`Unexpected skipped steps: ${JSON.stringify(skipped)}`);
   }
   console.log('Steps skipped on the second run:');

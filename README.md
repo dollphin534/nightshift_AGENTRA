@@ -29,7 +29,18 @@ TARGET_DIR=./target RUNS=10 npm run hunt
 
 ## Durable crew
 
-`npm run crew` runs the hunter and processes each flaky test with `diagnose`,
+`npm run crew` runs repeated cycles until `MAX_HOURS` (default 6) or
+`MAX_CYCLES` (default 1000), pausing `CYCLE_PAUSE_SECONDS` (default 120)
+between cycles. Hunts begin at 20 reruns and grow by one per cycle to 100.
+Each flaky test is attempted at most three times and kept only after guard,
+reviewer and isolated branch proof all pass. The current fixer and guard are
+stubs, so they cannot keep a fix. A short offline demonstration is:
+
+```sh
+OMEGA_MODEL= RUN_ID=demo MAX_HOURS=0.02 CYCLE_PAUSE_SECONDS=5 npm run crew
+```
+
+Each cycle processes flaky tests with `diagnose`,
 `fix`, and `check` steps. With `OMEGA_MODEL` set, diagnosis and review use the
 `omega run --backend` CLI, which can use Omega's saved OAuth login. An
 unqualified model uses the `openai` backend; `vendor:model` selects a backend.
