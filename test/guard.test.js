@@ -1,0 +1,97 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { guardFix } from '../src/guard.js';
+
+function git(cwd, ...args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env,
+    GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid' } }).trim();
+}
+
+test('guard checks the actual single-commit branch in an isolated repository', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'guard-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = path.join(root, 'target');
+  const testFile = path.join(target, 'test', 'race.test.js');
+  await mkdir(path.dirname(testFile), { recursive: true });
+  git(root, 'init', '-q');
+  const initial = "test('race', () => {\n  const now = Date.now();\n  assert.equal(now, 1);\n});\n";
+  await writeFile(testFile, initial);
+  await writeFile(path.join(target, 'app.js'), 'export const value = 1;\n');
+  await writeFile(path.join(root, 'outside.js'), 'original\n');
+  git(root, 'add', '.');
+  git(root, 'commit', '-qm', 'base');
+  const base = git(root, 'rev-parse', 'HEAD');
+  const run = (fix = { branch: 'candidate' }) => guardFix({ test: 'race', finding: { file: testFile }, fix, diagnosis: {}, targetDir: target });
+  async function candidate(changes) {
+    git(root, 'checkout', '-q', '--detach', base);
+    git(root, 'branch', '-f', 'candidate', base);
+    git(root, 'checkout', '-q', 'candidate');
+    await changes();
+    git(root, 'add', '-A');
+    git(root, 'commit', '-qm', 'candidate', '--allow-empty');
+    git(root, 'checkout', '-q', '--detach', base);
+  }
+  async function rejected(changes, reason) {
+    await candidate(changes);
+    const result = await run();
+    assert.equal(result.ok, false, result.notes);
+    assert.match(result.notes, reason);
+  }
+
+  git(root, 'branch', 'candidate');
+  assert.match((await run()).notes, /Empty/);
+  await rejected(async () => {}, /Empty/);
+  await rejected(() => writeFile(path.join(root, 'outside.js'), 'changed\n'), /outside TARGET_DIR/);
+  await rejected(() => rm(testFile), /Deleted test/);
+  await rejected(() => writeFile(testFile, initial.replace('test(', 'test.skip(')), /Skipped/);
+  await rejected(() => writeFile(testFile, initial.replace('const now', 't.skip();\n  const now')), /Skipped/);
+  await rejected(() => writeFile(testFile, initial + "test('other', { skip }, () => {});\n"), /Skipped/);
+  await rejected(() => writeFile(testFile, initial.replace('assert.equal(now, 1);', 'for (let i = 0; i < 3; i++) assert.equal(now, 1);')), /Retry|loop/);
+  await rejected(() => writeFile(testFile, initial.replace('assert.equal(now, 1);', 'assert.ok(true);')), /assertion/);
+  await rejected(() => writeFile(testFile, initial.replace('assert.equal(now, 1);', '')), /assertion/);
+  await rejected(() => writeFile(path.join(target, 'app.js'), 'export const retries = 3;\n'), /Retry/);
+  await rejected(() => writeFile(testFile, initial + 'test("slow", { timeout: 50000 }, () => {});\n'), /Timeout/);
+  await rejected(() => writeFile(path.join(target, 'app.js'), 'const TIMEOUT_MS = 50000;\n'), /Timeout/);
+  await rejected(() => writeFile(path.join(target, 'app.js'), 'setTimeout(f, 50000);\n'), /Timeout/);
+  await rejected(() => writeFile(path.join(target, 'app.js'), 'await delay(50000);\n'), /Timeout/);
+  await rejected(() => writeFile(testFile, initial.replace('assert.equal(now, 1);', 'return;\n  assert.equal(now, 1);')), /control flow/);
+  await rejected(() => writeFile(path.join(target, 'image.bin'), Buffer.from([0, 1, 2])), /binary/);
+
+  await candidate(() => writeFile(testFile, initial.replace('const now = Date.now();', 'const now = 1;')));
+  const result = await run();
+  assert.equal(result.ok, true, result.notes);
+  assert.equal(result.commit, git(root, 'rev-parse', 'candidate'));
+  assert.match(result.diff, /Date\.now/);
+  const supplied = path.join(root, 'saved.diff');
+  await writeFile(supplied, result.diff);
+  assert.equal((await run({ branch: 'candidate', diffPath: supplied })).ok, true);
+  await writeFile(supplied, 'forged diff');
+  assert.match((await run({ branch: 'candidate', diffPath: supplied })).notes, /does not match/);
+  await writeFile(testFile, 'uncommitted and unsafe');
+  assert.equal((await run()).ok, true, 'dirty working tree must not replace committed diff');
+  assert.equal(await readFile(testFile, 'utf8'), 'uncommitted and unsafe');
+  assert.equal((await run({ branch: 'missing' })).ok, false);
+  assert.equal((await run({ branch: '-bad' })).ok, false);
+});
+
+test('guard rejects candidate branches not directly based on HEAD', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'guard-base-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  git(root, 'init', '-q');
+  await writeFile(path.join(root, 'app.js'), 'one\n');
+  git(root, 'add', '.'); git(root, 'commit', '-qm', 'base');
+  git(root, 'checkout', '-qb', 'candidate');
+  await writeFile(path.join(root, 'app.js'), 'two\n');
+  git(root, 'commit', '-qam', 'first');
+  await writeFile(path.join(root, 'app.js'), 'three\n');
+  git(root, 'commit', '-qam', 'second');
+  git(root, 'checkout', '-q', '--detach', 'candidate~2');
+  const result = await guardFix({ fix: { branch: 'candidate' }, targetDir: root });
+  assert.equal(result.ok, false);
+  assert.match(result.notes, /directly atop HEAD/);
+});
