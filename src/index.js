@@ -1,1 +1,3 @@
-console.log('Flaky Night Shift');
+import { main } from './workflow.js';
+
+main();
