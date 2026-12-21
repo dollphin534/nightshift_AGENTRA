@@ -62,8 +62,10 @@ export function createAgents({ model = process.env.OMEGA_MODEL, workspace = path
         throw new Error('Reviewer returned an invalid verdict');
       }
       // A model verdict is advisory, not proof that a test was preserved.
-      // Fail closed on removals, skips, retries, or timeout changes.
-      if (response.verdict === 'approve' && (!diff.trim() || /^-(?!-)/m.test(diff) || /^\+.*\b(?:skip|todo|retry|retries|timeout|setTimeout)\b/im.test(diff))) {
+      // Allow determinism fixes that remove code, but fail closed on direct
+      // assertion/test removals and explicit skips, retries, and timeout changes.
+      const removedTest = /^-(?!-).*\b(?:(?:assert(?:ion)?(?:\.\w+)?|expect|should|verify|snapshot|throws|rejects|fail)\s*\(|(?:test|it|describe|suite)\s*(?:\.|\())/im.test(diff);
+      if (response.verdict === 'approve' && (!diff.trim() || removedTest || /^\+.*\b(?:skip|todo|retry|retries|timeout|setTimeout)\b/im.test(diff))) {
         return { test, verdict: 'reject', ok: false, notes: 'Diff is absent or requires manual safety review.' };
       }
       return { test, verdict: response.verdict, ok: response.verdict === 'approve', notes: response.reason.trim() };

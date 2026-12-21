@@ -41,10 +41,11 @@ test('agents provide evidence to the model and fail closed on unsafe diffs', asy
   const diagnosis = await agents.diagnose({ test: 'race', file: 'race.js', contents: 'source', failureOutput: 'failed' });
   assert.equal(diagnosis.notes, 'Timing race.');
   assert.match(prompts[0], /source.*failed/);
-  for (const diff of ['', '-assert.ok(x)', '+test.skip("x")', '+retry(3)', '+setTimeout(fn, 9000)']) {
+  for (const diff of ['', '-assert.ok(x)', '-assert.equal(x, y)', '-test("name", fn)', '+test.skip("x")', '+retry(3)', '+setTimeout(fn, 9000)']) {
     assert.equal((await agents.review({ test: 'race', diff })).verdict, 'reject');
   }
   assert.equal((await agents.review({ test: 'race', diff: '+const x = 1;' })).verdict, 'approve');
+  assert.equal((await agents.review({ test: 'race', diff: '-const x = Math.random();\n+const x = 1;' })).verdict, 'approve');
 });
 
 test('retains a reviewer rejection and its reason for an empty diff', async () => {

@@ -6,6 +6,8 @@ import { createOmega, defineWorkflow, toolStep, FileWorkflowRunStore } from '@fu
 import { hunt } from './hunter.js';
 import { createAgents } from './agents.js';
 import { proveFix } from './proof.js';
+import { runFixer } from './fixer.js';
+import { guardFix as defaultGuardFix } from './guard.js';
 
 function stepKey(runId, name, identity = '') {
   const digest = createHash('sha256').update(JSON.stringify([runId, name, identity])).digest('hex');
@@ -25,8 +27,7 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
   maxHours = process.env.MAX_HOURS || 6, maxCycles = process.env.MAX_CYCLES || 1000,
   pauseSeconds = process.env.CYCLE_PAUSE_SECONDS ?? 120, huntTests = hunt,
   onStep = () => {}, onSkip = () => {}, onStepStart = () => {}, agents = createAgents(),
-  fixTest = async ({ test }) => ({ test, branch: null, diffPath: null, ok: false, notes: 'Fix pending (stub).' }),
-  guardFix = async () => ({ ok: false, notes: 'Guard not available (stub).' }),
+  fixTest = runFixer, guardFix = defaultGuardFix,
   prove = proveFix, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
   if (typeof runId !== 'string' || !runId.trim()) throw new Error('RUN_ID must not be empty');
@@ -122,22 +123,22 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
           failureOutput: finding.failureOutput || 'No failure output was captured.',
         }));
         const fix = await cycleStep(`fix:${finding.test}`, identity, async () => {
-          try { return await fixTest({ test: finding.test, finding, diagnosis, attempt: previous.count + 1, cycle }); }
+          try { return await fixTest({ test: finding.test, finding, diagnosis, attempt: previous.count + 1, cycle, runId, runsDir: directory }); }
           catch (error) { return { test: finding.test, branch: null, diffPath: null, ok: false, notes: `Fix failed: ${error.message}` }; }
         });
         const check = await cycleStep(`check:${finding.test}`, identity, async () => {
           let guard;
-          try { guard = await guardFix({ test: finding.test, finding, fix, diagnosis }); }
+          try { guard = await guardFix({ test: finding.test, finding, fix, diagnosis, runId, runsDir: directory }); }
           catch (error) { guard = { ok: false, notes: `Guard failed: ${error.message}` }; }
           let reviewer;
           try {
-            const diff = fix.diffPath ? await readFile(fix.diffPath, 'utf8') : '';
+            const diff = guard.diff ?? (fix.diffPath ? await readFile(fix.diffPath, 'utf8') : '');
             const result = await agents.review({ test: finding.test, diff });
             reviewer = { ...result, verdict: result.verdict || 'not available' };
           } catch (error) { reviewer = { verdict: 'reject', ok: false, notes: `Review failed: ${error.message}` }; }
           let proof = { skipped: true, reason: 'Fix, guard, or reviewer did not approve.' };
           if (fix.ok && fix.branch && guard.ok && reviewer.verdict === 'approve') {
-            try { proof = await prove({ test: finding, branch: fix.branch, runs: 20 }); }
+            try { proof = await prove({ test: finding, branch: guard.commit || fix.branch, runs: 20 }); }
             catch (error) { proof = { runs: 0, failures: 0, error: error.message }; }
           }
           return { guard, reviewer, proof, sonar: 'not available',
