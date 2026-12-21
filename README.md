@@ -31,9 +31,9 @@ TARGET_DIR=./target RUNS=10 npm run hunt
 
 `npm run crew` runs the hunter and processes each flaky test with `diagnose`,
 `fix`, and `check` steps. With `OMEGA_MODEL` set, diagnosis and review use the
-`omega agents run` CLI; an unqualified model name is prefixed with `openai:`.
-That CLI currently requires a provider API key even when Omega has an OAuth
-login. Without `OMEGA_MODEL`, diagnosis and review use offline stubs. The fix
+`omega run --backend` CLI, which can use Omega's saved OAuth login. An
+unqualified model uses the `openai` backend; `vendor:model` selects a backend.
+Without `OMEGA_MODEL`, diagnosis and review use offline stubs. The fix
 step is also a stub: it does not modify code or create branches, so its empty
 diff is rejected by the reviewer. Model calls send the test contents, failure
 output, and proposed diff to the configured provider. It writes `runs/report.md` and stores completed Omega step runs in

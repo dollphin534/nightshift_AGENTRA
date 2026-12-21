@@ -1,29 +1,31 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 
-// The core provider API expects configured credentials; omega agents also
-// requires a provider-qualified model and does not consume the OAuth login.
-// Do not silently replace a failed model call with a fabricated answer.
-async function askOmega(task, model, workspace) {
-  const spec = model.includes(':') || model === 'echo' ? model : `openai:${model}`;
+const agentSpec = fileURLToPath(new URL('./agent-spec.json', import.meta.url));
+
+// omega run resolves the backend through Omega's saved login.
+export async function askOmega(task, model, workspace) {
+  const separator = model.indexOf(':');
+  const backend = separator === -1 ? 'openai' : model.slice(0, separator);
+  const modelId = separator === -1 ? model : model.slice(separator + 1);
+  const env = { ...process.env };
+  delete env.OPENAI_API_KEY;
   let stdout;
   try {
     ({ stdout } = await execFileAsync(process.env.OMEGA_BIN || 'omega', [
-      'agents', 'run', task, '--model', spec, '--workspace', workspace,
-      '--ephemeral', '--no-browser', '--approval', 'deny', '--json',
-    ], { maxBuffer: 16 * 1024 * 1024 }));
+      'run', '--backend', backend, '--model', modelId, '--spec', agentSpec,
+      '--input', task, '--no-mcp', '--no-learned-skills',
+    ], { cwd: workspace, env, maxBuffer: 16 * 1024 * 1024 }));
   } catch (error) {
     // execFile's default error includes the complete prompt and test source.
     throw new Error(`Omega agent failed: ${error.stderr?.trim() || error.code || 'unknown error'}`);
   }
-  const result = JSON.parse(stdout);
-  if (result.status !== 'completed' || typeof result.output !== 'string' || !result.output.trim()) {
-    throw new Error('Omega did not return a completed response');
-  }
-  return result.output.trim();
+  if (!stdout.trim()) throw new Error('Omega did not return a completed response');
+  return stdout.trim();
 }
 
 export function createAgents({ model = process.env.OMEGA_MODEL, workspace = path.resolve('.'),
@@ -46,7 +48,7 @@ export function createAgents({ model = process.env.OMEGA_MODEL, workspace = path
       }
       // A model verdict is advisory, not proof that a test was preserved.
       // Fail closed on removals, skips, retries, or timeout changes.
-      if (!diff.trim() || /^-(?!-)/m.test(diff) || /^\+.*\b(?:skip|todo|retry|retries|timeout|setTimeout)\b/im.test(diff)) {
+      if (response.verdict === 'approve' && (!diff.trim() || /^-(?!-)/m.test(diff) || /^\+.*\b(?:skip|todo|retry|retries|timeout|setTimeout)\b/im.test(diff))) {
         return { test, verdict: 'reject', ok: false, notes: 'Diff is absent or requires manual safety review.' };
       }
       return { test, verdict: response.verdict, ok: response.verdict === 'approve', notes: response.reason.trim() };

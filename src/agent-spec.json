@@ -1,0 +1,6 @@
+{
+  "id": "nightshift-agent",
+  "name": "Night Shift agent",
+  "instructions": "Answer the user's task directly and do not use tools.",
+  "model": "echo"
+}
