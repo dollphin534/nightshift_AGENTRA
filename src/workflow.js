@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createOmega, defineWorkflow, toolStep, FileWorkflowRunStore } from '@future-agi/omega-core';
 import { hunt } from './hunter.js';
+import { createAgents } from './agents.js';
 
 // Each operation is its own Omega workflow run. The deterministic store key
 // binds its result to the caller's run ID and to the test's full identity.
@@ -14,7 +15,7 @@ function stepKey(runId, name, identity = '') {
 
 export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
   runsDir = process.env.RUNS_DIR || 'runs', huntTests = hunt, onStep = () => {},
-  onSkip = () => {}, onStepStart = () => {} } = {}) {
+  onSkip = () => {}, onStepStart = () => {}, agents = createAgents() } = {}) {
   if (typeof runId !== 'string' || !runId.trim()) throw new Error('RUN_ID must not be empty');
   const directory = path.resolve(runsDir);
   await mkdir(directory, { recursive: true });
@@ -54,14 +55,16 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
   const results = [];
   for (const finding of findings.flaky) {
     const identity = JSON.stringify([finding.file, finding.test]);
-    const diagnosis = await step(`diagnose:${finding.test}`, identity, () => ({
-      test: finding.test, file: finding.file, notes: 'Diagnosis pending (stub).',
+    const diagnosis = await step(`diagnose:${finding.test}`, identity, async () => agents.diagnose({
+      test: finding.test, file: finding.file,
+      contents: process.env.OMEGA_MODEL && finding.file ? await readFile(finding.file, 'utf8') : '',
+      failureOutput: finding.failureOutput || 'No failure output was captured.',
     }));
     const fix = await step(`fix:${finding.test}`, identity, () => ({
       test: finding.test, branch: null, diffPath: null, ok: false, notes: 'Fix pending (stub).',
     }));
-    const check = await step(`check:${finding.test}`, identity, () => ({
-      test: finding.test, ok: false, notes: 'Check pending (stub).',
+    const check = await step(`check:${finding.test}`, identity, async () => agents.review({
+      test: finding.test, diff: fix.diffPath ? await readFile(fix.diffPath, 'utf8') : '',
     }));
     results.push({ finding, diagnosis, fix, check });
   }

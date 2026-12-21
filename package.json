@@ -9,7 +9,7 @@
     "test": "node --test test/",
     "start": "node src/index.js",
     "hunt": "node src/hunter.js",
-    "crew": "node src/workflow.js"
+    "crew": "node --env-file-if-exists=.env src/workflow.js"
   },
   "dependencies": {
     "@future-agi/omega-core": "^1.9.0",

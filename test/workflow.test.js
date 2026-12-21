@@ -19,7 +19,12 @@ test('resumes after the first fix without repeating finished steps', async (t) =
     { test: 'first', file: 'a.test.js', runs: 2, passes: 1, fails: 1 },
     { test: 'second', file: 'b.test.js', runs: 2, passes: 1, fails: 1 },
   ], stable: [], broken: [] });
-  const options = { runsDir, runId: 'test-run', huntTests };
+  const agentCalls = [];
+  const agents = {
+    diagnose: async ({ test }) => { agentCalls.push(`diagnose:${test}`); return { notes: `Cause of ${test}` }; },
+    review: async ({ test, diff }) => { agentCalls.push(`review:${test}`); assert.equal(diff, ''); return { verdict: 'reject', notes: 'No fix.' }; },
+  };
+  const options = { runsDir, runId: 'test-run', huntTests, agents };
   await assert.rejects(runCrew({ ...options, onStep(name) {
     calls.push(name);
     if (name === 'fix:first') throw new Error('simulated crash');
@@ -31,6 +36,9 @@ test('resumes after the first fix without repeating finished steps', async (t) =
   assert.deepEqual(calls, ['hunt', 'diagnose:first', 'fix:first', 'check:first',
     'diagnose:second', 'fix:second', 'check:second', 'report']);
   assert.equal(result.results.length, 2);
-  assert.match(await readFile(path.join(runsDir, 'report.md'), 'utf8'), /first/);
+  const report = await readFile(path.join(runsDir, 'report.md'), 'utf8');
+  assert.match(report, /Cause of first/);
+  assert.match(report, /"verdict": "reject"/);
   await runCrew({ ...options, onStep: () => assert.fail('completed step repeated') });
+  assert.deepEqual(agentCalls, ['diagnose:first', 'review:first', 'diagnose:second', 'review:second']);
 });

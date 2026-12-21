@@ -13,8 +13,10 @@ export function parseResults(output) {
     const { type, data } = JSON.parse(line);
     if ((type !== 'test:pass' && type !== 'test:fail') || !data ||
         data.skip || data.todo || data.details?.type === 'suite') return [];
-    return [{ test: data.name, file: data.file ?? null, line: data.line ?? null,
-      column: data.column ?? null, passed: type === 'test:pass' }];
+    const outcome = { test: data.name, file: data.file ?? null, line: data.line ?? null,
+      column: data.column ?? null, passed: type === 'test:pass' };
+    if (!outcome.passed && data.details?.error) outcome.failureOutput = JSON.stringify(data.details.error);
+    return [outcome];
   });
 }
 
@@ -44,6 +46,7 @@ export async function hunt({ targetDir = process.env.TARGET_DIR || './target',
       const record = records.get(key);
       record.runs++;
       record[outcome.passed ? 'passes' : 'fails']++;
+      if (outcome.failureOutput) record.failureOutput = outcome.failureOutput;
     }
   }
   const result = { flaky: [], stable: [], broken: [] };

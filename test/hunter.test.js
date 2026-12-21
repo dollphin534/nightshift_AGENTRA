@@ -14,3 +14,10 @@ test('parses pass and fail events and ignores skipped tests and suites', () => {
     { test: 'fails', file: '/project/a.test.js', line: 3, column: 1, passed: false },
   ]);
 });
+
+test('retains captured failure details for diagnosis', () => {
+  const output = JSON.stringify({ type: 'test:fail', data: { name: 'race', file: 'a.js',
+    details: { type: 'test', error: { cause: { actual: 'second', expected: 'first' } } } } });
+  const [result] = parseResults(output);
+  assert.deepEqual(JSON.parse(result.failureOutput), { cause: { actual: 'second', expected: 'first' } });
+});
