@@ -13,6 +13,7 @@ async function fixture(t, exit = 0, cleanupExit = 0) {
   const target = path.join(dir, 'target');
   const binary = path.join(dir, 'fake-docker');
   const record = path.join(dir, 'record.json');
+  const cleanupRecord = path.join(dir, 'cleanup.json');
   const old = { ...process.env };
   t.after(async () => {
     for (const key of ['NIGHTSHIFT_DOCKER_BIN', 'GITHUB_TOKEN', 'OTHER_MARKER', 'DOCKER_HOST']) {
@@ -25,7 +26,7 @@ async function fixture(t, exit = 0, cleanupExit = 0) {
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
-if (args[0] === 'rm') { process.stderr.write('synthetic-secret-very-long'); process.exit(${cleanupExit}); }
+if (args[0] === 'rm') { fs.writeFileSync(${JSON.stringify(cleanupRecord)}, JSON.stringify(args)); process.stderr.write('synthetic-secret-very-long'); process.exit(${cleanupExit}); }
 const mount = args[args.indexOf('--mount') + 1];
 const root = mount.match(/src=([^,]+),/)[1];
 const runner = args[args.lastIndexOf('--mount') + 1].match(/src=([^,]+),/)[1];
@@ -40,7 +41,7 @@ process.exit(${exit});
   process.env.GITHUB_TOKEN = 'synthetic-secret-very-long';
   process.env.OTHER_MARKER = 'host-only-marker';
   process.env.DOCKER_HOST = 'tcp://attacker.invalid:2375';
-  return { dir, target, record };
+  return { dir, target, record, cleanupRecord };
 }
 
 test('runs a filtered snapshot with fixed security settings and maps reporter files', async (t) => {
@@ -233,21 +234,42 @@ else:
 });
 
 test('does not expose Docker cleanup stderr on failure', async (t) => {
-  const { target } = await fixture(t, 0, 1);
+  const { target, record, cleanupRecord } = await fixture(t, 0, 1);
   await assert.rejects(runContainerTests({ target }), (error) => {
     assert.match(error.message, /cleanup failed/);
     assert.doesNotMatch(error.message, /synthetic-secret/);
     return true;
   });
+  const { root } = JSON.parse(await readFile(record, 'utf8'));
+  assert.deepEqual(JSON.parse(await readFile(cleanupRecord, 'utf8')).slice(0, 2), ['rm', '--force']);
+  await assert.rejects(lstat(path.dirname(root)), { code: 'ENOENT' });
+});
+
+test('preserves sanitized runner and Docker cleanup failures and removes the snapshot', async (t) => {
+  const { target, record, cleanupRecord } = await fixture(t, 125, 1);
+  await assert.rejects(runContainerTests({ target }), (error) => {
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.errors.length, 2);
+    assert.match(error.errors[0].message, /Docker runner failed \(125\)/);
+    assert.match(error.errors[1].message, /Docker container cleanup failed/);
+    assert.doesNotMatch(`${error.stack} ${error.errors.map((item) => item.stack).join(' ')}`, /synthetic-secret/);
+    return true;
+  });
+  const { root, args } = JSON.parse(await readFile(record, 'utf8'));
+  assert.deepEqual(JSON.parse(await readFile(cleanupRecord, 'utf8')), ['rm', '--force', args[args.indexOf('--name') + 1]]);
+  await assert.rejects(lstat(path.dirname(root)), { code: 'ENOENT' });
 });
 
 test('fails closed when Docker cannot launch the container', async (t) => {
-  const { target } = await fixture(t, 125);
+  const { target, record, cleanupRecord } = await fixture(t, 125);
   await assert.rejects(runContainerTests({ target }), (error) => {
     assert.match(error.message, /Docker runner failed \(125\)/);
     assert.doesNotMatch(error.message, /synthetic-secret/);
     return true;
   });
+  const { root } = JSON.parse(await readFile(record, 'utf8'));
+  assert.deepEqual(JSON.parse(await readFile(cleanupRecord, 'utf8')).slice(0, 2), ['rm', '--force']);
+  await assert.rejects(lstat(path.dirname(root)), { code: 'ENOENT' });
   process.env.NIGHTSHIFT_DOCKER_BIN = 'docker';
   await assert.rejects(runContainerTests({ target }), /absolute path/);
 });

@@ -169,6 +169,8 @@ export async function runContainerTests({ target, testName, testFile, runIndex, 
   // the trusted CLI and is never mounted into the candidate container.
   if (process.platform === 'darwin') env.DOCKER_HOST = `unix://${path.join(os.homedir(), '.docker/run/docker.sock')}`;
   let started = false;
+  let result;
+  const errors = [];
   try {
     // Keep the host-side snapshot private. Docker mounts the candidate and
     // runner directories directly, so the container need not traverse base.
@@ -196,21 +198,30 @@ export async function runContainerTests({ target, testName, testFile, runIndex, 
       ...(testName === undefined ? [] : [`--test-name-pattern=${testName}`]),
       ...(relative ? [`/workspace/${relative.split(path.sep).join('/')}`] : [])];
     started = true;
-    const result = await run(binary, args, env);
-    if (result.signal) throw new Error(`Docker runner interrupted: ${result.signal}`);
+    const execution = await run(binary, args, env);
+    if (execution.signal) throw new Error(`Docker runner interrupted: ${execution.signal}`);
     // Docker reserves 125-127 for invocation/launch failures.
-    if ([125, 126, 127].includes(result.status)) throw new Error(`Docker runner failed (${result.status})`);
-    return { ...result, stdout: mapLocations(result.stdout, root) };
-  } finally {
-    try {
-      if (started) {
-        const cleanup = await run(binary, ['rm', '--force', name], env, 10_000);
-        if (cleanup.signal || (cleanup.status !== 0 && !/No such container/i.test(cleanup.stderr))) {
-          throw new Error('Docker container cleanup failed');
-        }
-      }
-    } finally {
-      await rm(base, { recursive: true, force: true });
-    }
+    if ([125, 126, 127].includes(execution.status)) throw new Error(`Docker runner failed (${execution.status})`);
+    result = { ...execution, stdout: mapLocations(execution.stdout, root) };
+  } catch (error) {
+    errors.push(error);
   }
+  try {
+    if (started) {
+      const cleanup = await run(binary, ['rm', '--force', name], env, 10_000);
+      if (cleanup.signal || (cleanup.status !== 0 && !/No such container/i.test(cleanup.stderr))) {
+        throw new Error('Docker container cleanup failed');
+      }
+    }
+  } catch (error) {
+    errors.push(error);
+  }
+  try {
+    await rm(base, { recursive: true, force: true });
+  } catch (error) {
+    errors.push(error);
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, 'Container run and cleanup failed');
+  return result;
 }
