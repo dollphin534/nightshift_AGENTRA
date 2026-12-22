@@ -15,11 +15,13 @@ const defaultGit = async (args, { cwd, signal, token, https }) => {
   const run = async () => (await exec('git', args, { cwd, signal, env, maxBuffer: 1024 * 1024 })).stdout.trim();
   if (!https || (args[0] !== 'push' && args[0] !== 'ls-remote')) return run();
 
-  // Give Git's askpass helper the token once over a private local socket. Git
-  // and its hooks inherit neither the token nor an authorization header.
+  // Git tries its configured credential helpers first. If they provide no
+  // credentials, askpass supplies the token once over a private local socket.
+  // Git and its hooks inherit neither the token nor an authorization header.
   // Unix socket paths are short (notably on macOS). A long TMPDIR can cause
   // listen to truncate the path, leaving chmod and askpass targeting no socket.
-  const tempRoot = Buffer.byteLength(path.join(tmpdir(), 'gate-auth-XXXXXXXX', 's')) < 100 ? tmpdir() : '/tmp';
+  const systemTmp = path.resolve(tmpdir());
+  const tempRoot = Buffer.byteLength(path.join(systemTmp, 'gate-auth-XXXXXXXX', 's')) < 100 ? systemTmp : '/tmp';
   const dir = await mkdtemp(path.join(tempRoot, 'gate-auth-'));
   const socketPath = path.join(dir, 's');
   const wrapper = path.join(dir, 'askpass');
@@ -46,7 +48,6 @@ const defaultGit = async (args, { cwd, signal, token, https }) => {
       NIGHTSHIFT_GATE_SOCKET: socketPath,
       NIGHTSHIFT_GATE_NODE: process.execPath,
       NIGHTSHIFT_GATE_HELPER: fileURLToPath(new URL('./git-askpass.cjs', import.meta.url)),
-      GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
     });
     for (const key of Object.keys(env)) {
       if (key.startsWith('GIT_TRACE') || key === 'GIT_CURL_VERBOSE' || key === 'NODE_DEBUG') delete env[key];

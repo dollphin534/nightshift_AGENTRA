@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -219,14 +220,79 @@ test('HTTPS git authentication uses a one-use socket, not argv or inherited cred
     assert.doesNotMatch(JSON.stringify(entry), /secret-github|secret-sonar|fake-(?:github|sonar)-token-9281/);
     if (entry.args[0] === 'push' || entry.args[0] === 'ls-remote') {
       assert.ok(Buffer.byteLength(entry.env.NIGHTSHIFT_GATE_SOCKET) < 100);
-      assert.equal(entry.env.GIT_CONFIG_KEY_0, 'credential.helper');
-      assert.equal(entry.env.GIT_CONFIG_VALUE_0, '');
+      assert.notEqual(entry.env.GIT_CONFIG_KEY_0, 'credential.helper');
       assert.equal(entry.authenticated, true);
       assert.equal(entry.reused, false);
     } else {
       assert.equal(entry.env.GIT_CONFIG_KEY_0, undefined);
     }
   }
+});
+
+test('HTTPS push preserves an existing Git credential helper before token fallback', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'gate-helper-'));
+  const bin = path.join(dir, 'bin');
+  await mkdir(bin);
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const helper = path.join(dir, 'credential-helper');
+  const config = path.join(dir, 'gitconfig');
+  const log = path.join(dir, 'calls.jsonl');
+  const keys = ['PATH', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GATE_REAL_GIT',
+    'GATE_TEST_LOG', 'GATE_TEST_SHA', 'GATE_USE_FALLBACK', 'GITHUB_TOKEN', 'SONAR_TOKEN', 'TMPDIR'];
+  const old = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  t.after(async () => {
+    for (const key of keys) {
+      if (old[key] === undefined) delete process.env[key]; else process.env[key] = old[key];
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  await writeFile(helper, '#!/bin/sh\nif [ "$1" = get ]; then printf "username=existing-user\\npassword=existing-fake-credential\\n\\n"; fi\n', { mode: 0o700 });
+  execFileSync(realGit, ['config', '--file', config, 'credential.helper', helper]);
+  await writeFile(path.join(bin, 'git'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args[0] === 'rev-parse') console.log(process.env.GATE_TEST_SHA);
+if (args[0] === 'remote') console.log('https://github.com/acme/repo.git');
+if (args[0] === 'ls-remote' || args[0] === 'push') {
+  const fallback = process.env.GATE_USE_FALLBACK === '1';
+  const gitArgs = fallback ? ['-c', 'credential.helper=', 'credential', 'fill'] : ['credential', 'fill'];
+  const fill = spawnSync(process.env.GATE_REAL_GIT, gitArgs, {
+    input: 'protocol=https\\nhost=github.com\\n\\n', encoding: 'utf8'
+  });
+  const helperUsed = fill.status === 0 && fill.stdout.includes(
+    fallback ? 'password=secret-github\\n' : 'password=existing-fake-credential\\n');
+  const safe = !JSON.stringify(process.env).includes('fake-github-token-9281') &&
+    !JSON.stringify(process.env).includes('fake-sonar-token-9281');
+  fs.appendFileSync(process.env.GATE_TEST_LOG, JSON.stringify({ args, helperUsed, safe,
+    cwd: process.cwd(), absolute: path.isAbsolute(process.env.GIT_ASKPASS),
+    executable: !!(fs.statSync(process.env.GIT_ASKPASS).mode & 0o100),
+    helperAbsolute: path.isAbsolute(process.env.NIGHTSHIFT_GATE_HELPER) }) + '\\n');
+  if (!helperUsed) process.exit(1);
+}
+`, { mode: 0o700 });
+  Object.assign(process.env, { PATH: `${bin}${path.delimiter}${old.PATH}`, GIT_CONFIG_GLOBAL: config,
+    GIT_CONFIG_NOSYSTEM: '1', GATE_REAL_GIT: realGit, GATE_TEST_LOG: log, GATE_TEST_SHA: sha,
+    GITHUB_TOKEN: 'fake-github-token-9281', SONAR_TOKEN: 'fake-sonar-token-9281',
+    TMPDIR: path.relative(process.cwd(), dir) });
+  const f = fixture();
+  delete f.args.git;
+  f.args.cwd = dir;
+  f.args.timeoutMs = 5000;
+  assert.equal((await gatekeeper(f.args)).verdict, 'passed');
+  process.env.GATE_USE_FALLBACK = '1';
+  assert.equal((await gatekeeper(f.args)).verdict, 'passed');
+  const calls = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(calls.map((call) => call.args[0]), ['ls-remote', 'push', 'ls-remote', 'push']);
+  for (const call of calls) {
+    assert.equal(call.helperUsed, true);
+    assert.equal(call.safe, true);
+    assert.equal(call.cwd, dir);
+    assert.equal(call.absolute && call.executable && call.helperAbsolute, true);
+    assert.doesNotMatch(JSON.stringify(call), /existing-fake-credential|secret-github|secret-sonar/);
+  }
+  assert.deepEqual(calls[1].args, ['push', 'origin', `${sha}:refs/heads/${branch}`]);
 });
 
 test('a late operation cannot continue to push after timeout', async () => {
