@@ -13,6 +13,34 @@ const REPORTER = fileURLToPath(new URL('./hunter-reporter.js', import.meta.url))
 const LIMIT = 16 * 1024 * 1024;
 const TIMEOUT = 60_000;
 
+// This trusted bootstrap runs as the unprivileged container user. Neither the
+// snapshot nor the reporter bind mount is writable; only the bounded tmpfs is.
+const BOOTSTRAP = `
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const os = require('node:os');
+try {
+  fs.cpSync('/input', '/workspace', { recursive: true });
+  function writable(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const item = path.join(dir, entry.name);
+      const stat = fs.lstatSync(item);
+      if (!stat.isFile() && !stat.isDirectory()) throw new Error('unsafe snapshot');
+      fs.chmodSync(item, stat.mode | 0o200);
+      if (stat.isDirectory()) writable(item);
+    }
+  }
+  writable('/workspace');
+  const result = spawnSync('/usr/local/bin/node', process.argv.slice(2), { stdio: 'inherit' });
+  if (result.error) throw result.error;
+  process.exit(result.signal ? 128 + (os.constants.signals[result.signal] || 1) : result.status);
+} catch {
+  console.error('Container test setup failed');
+  process.exit(125);
+}
+`;
+
 function excluded(name) {
   return /^(?:\.git(?:config|modules|-credentials)?|\.env(?:\..*)?|\.npmrc|\.yarnrc(?:\.yml)?|\.pypirc|\.netrc|\.ssh|\.aws|\.azure|\.docker|\.kube|\.gnupg|credentials?(?:\..*)?|secrets?(?:\..*)?|id_rsa(?:\..*)?|id_ed25519(?:\..*)?)$/i.test(name) ||
     /\.(?:pem|key|p12|pfx|keystore)$/i.test(name);
@@ -33,6 +61,7 @@ async function snapshot(source, destination, secrets) {
     if (info.isSymbolicLink()) throw new Error(`Symlink in candidate snapshot: ${from}`);
     if (info.isDirectory()) {
       await mkdir(to, { mode: 0o755 });
+      await chmod(to, 0o755);
       await snapshot(from, to, secrets);
     } else if (info.isFile()) {
       const file = await open(from, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -41,7 +70,9 @@ async function snapshot(source, destination, secrets) {
         if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino) throw new Error('Candidate changed during snapshot');
         const data = await file.readFile();
         if (secrets.some((secret) => data.includes(secret))) throw new Error('Candidate contains an environment credential');
-        await writeFile(to, data, { mode: 0o444, flag: 'wx' });
+        const mode = info.mode & 0o111 ? 0o555 : 0o444;
+        await writeFile(to, data, { mode, flag: 'wx' });
+        await chmod(to, mode);
       } finally { await file.close(); }
     } else throw new Error(`Unsafe file type in candidate snapshot: ${from}`);
   }
@@ -50,7 +81,7 @@ async function snapshot(source, destination, secrets) {
 function run(binary, args, env, timeout = TIMEOUT) {
   return new Promise((resolve, reject) => {
     execFile(binary, args, { env, encoding: 'utf8', maxBuffer: LIMIT, timeout }, (error, stdout, stderr) => {
-      if (error && typeof error.code !== 'number' && !error.signal) return reject(error);
+      if (error && typeof error.code !== 'number' && !error.signal) return reject(new Error('Docker CLI could not be executed or exceeded its output limit'));
       resolve({ status: error ? (typeof error.code === 'number' ? error.code : null) : 0,
         signal: error?.signal ?? null, stdout, stderr });
     });
@@ -102,8 +133,13 @@ export async function runContainerTests({ target, testName, testFile, runIndex }
     await chmod(base, 0o711);
     await mkdir(candidate, { mode: 0o755 });
     await mkdir(runner, { mode: 0o755 });
+    await chmod(candidate, 0o755);
+    await chmod(runner, 0o755);
     await snapshot(root, candidate, sensitiveValues());
     await writeFile(path.join(runner, 'reporter.mjs'), await readFile(REPORTER), { mode: 0o444 });
+    await writeFile(path.join(runner, 'bootstrap.cjs'), BOOTSTRAP, { mode: 0o444 });
+    await chmod(path.join(runner, 'reporter.mjs'), 0o444);
+    await chmod(path.join(runner, 'bootstrap.cjs'), 0o444);
     if (relative) {
       const stat = await lstat(path.join(candidate, relative)).catch(() => null);
       if (!stat?.isFile()) throw new Error('testFile is absent from candidate snapshot');
@@ -111,24 +147,25 @@ export async function runContainerTests({ target, testName, testFile, runIndex }
     const args = ['run', '--rm', '--name', name, '--pull=never', '--network=none', '--read-only',
       '--user=65534:65534', '--cap-drop=ALL', '--security-opt=no-new-privileges',
       '--memory=512m', '--cpus=1', '--pids-limit=128', '--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m',
-      '--mount', `type=bind,src=${candidate},dst=/workspace,readonly`,
+      '--tmpfs=/workspace:rw,exec,nosuid,nodev,uid=65534,gid=65534,mode=0755,size=256m',
+      '--mount', `type=bind,src=${candidate},dst=/input,readonly`,
       '--mount', `type=bind,src=${runner},dst=/runner,readonly`, '--workdir=/workspace',
       ...(runIndex === undefined ? [] : ['--env', `NIGHTSHIFT_RUN_INDEX=${runIndex}`]),
-      '--entrypoint=/usr/local/bin/node', IMAGE, '--test', '--test-reporter=/runner/reporter.mjs',
+      '--entrypoint=/usr/local/bin/node', IMAGE, '/runner/bootstrap.cjs', '--test', '--test-reporter=/runner/reporter.mjs',
       ...(testName === undefined ? [] : [`--test-name-pattern=${testName}`]),
       ...(relative ? [`/workspace/${relative.split(path.sep).join('/')}`] : [])];
     started = true;
     const result = await run(binary, args, env);
     if (result.signal) throw new Error(`Docker runner interrupted: ${result.signal}`);
     // Docker reserves 125-127 for invocation/launch failures.
-    if ([125, 126, 127].includes(result.status)) throw new Error(`Docker runner failed (${result.status}): ${result.stderr}`);
+    if ([125, 126, 127].includes(result.status)) throw new Error(`Docker runner failed (${result.status})`);
     return { ...result, stdout: mapLocations(result.stdout, root) };
   } finally {
     try {
       if (started) {
         const cleanup = await run(binary, ['rm', '--force', name], env, 10_000);
         if (cleanup.signal || (cleanup.status !== 0 && !/No such container/i.test(cleanup.stderr))) {
-          throw new Error(`Docker container cleanup failed: ${cleanup.stderr || cleanup.signal || cleanup.status}`);
+          throw new Error('Docker container cleanup failed');
         }
       }
     } finally {

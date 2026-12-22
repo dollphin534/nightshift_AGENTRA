@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { runContainerTests } from '../src/container.js';
 
-async function fixture(t, exit = 0) {
+async function fixture(t, exit = 0, cleanupExit = 0) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'container-test-'));
   const target = path.join(dir, 'target');
   const binary = path.join(dir, 'fake-docker');
@@ -22,13 +23,14 @@ async function fixture(t, exit = 0) {
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
-if (args[0] === 'rm') process.exit(0);
+if (args[0] === 'rm') { process.stderr.write('synthetic-secret-very-long'); process.exit(${cleanupExit}); }
 const mount = args[args.indexOf('--mount') + 1];
 const root = mount.match(/src=([^,]+),/)[1];
+const runner = args[args.lastIndexOf('--mount') + 1].match(/src=([^,]+),/)[1];
 function files(dir, rel = '') { return fs.readdirSync(dir, {withFileTypes:true}).flatMap(e => e.isDirectory() ? files(path.join(dir,e.name),path.join(rel,e.name)) : [[path.join(rel,e.name),fs.readFileSync(path.join(dir,e.name),'utf8')]]); }
-fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({args, env:process.env, root, files:files(root)}));
+fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({args, env:process.env, root, files:files(root), modes:Object.fromEntries(files(root).map(([name]) => [name, fs.statSync(path.join(root,name)).mode & 0o777])), bootstrap:fs.readFileSync(path.join(runner,'bootstrap.cjs'),'utf8')}));
 process.stdout.write(JSON.stringify({type:'test:pass',data:{name:'works',file:'/workspace/a.test.js'}})+'\\n');
-process.stderr.write('diagnostic');
+process.stderr.write(${exit === 125 ? "'synthetic-secret-very-long'" : "'diagnostic'"});
 process.exit(${exit});
 `);
   await chmod(binary, 0o755);
@@ -42,6 +44,7 @@ process.exit(${exit});
 test('runs a filtered snapshot with fixed security settings and maps reporter files', async (t) => {
   const { target, record } = await fixture(t, 1);
   await writeFile(path.join(target, 'a.test.js'), 'test source');
+  await writeFile(path.join(target, 'script'), '#!/bin/sh\n', { mode: 0o755 });
   await writeFile(path.join(target, '.env.local'), 'synthetic-secret-very-long');
   await writeFile(path.join(target, '.npmrc'), 'synthetic-secret-very-long');
   await mkdir(path.join(target, '.git'));
@@ -54,7 +57,42 @@ test('runs a filtered snapshot with fixed security settings and maps reporter fi
   assert.equal(result.stderr, 'diagnostic');
   assert.equal(JSON.parse(result.stdout).data.file, path.join(target, 'a.test.js'));
   const data = JSON.parse(await readFile(record, 'utf8'));
-  assert.deepEqual(data.files, [['a.test.js', 'test source']]);
+  assert.deepEqual(data.files, [['a.test.js', 'test source'], ['script', '#!/bin/sh\n']]);
+  assert.deepEqual(data.modes, { 'a.test.js': 0o444, script: 0o555 });
+  const mounts = data.args.flatMap((arg, index) => arg === '--mount' ? [data.args[index + 1]] : []);
+  assert.equal(mounts.length, 2);
+  assert.ok(mounts[0].includes('dst=/input,readonly'));
+  assert.ok(mounts[1].includes('dst=/runner,readonly'));
+  assert.ok(data.args.includes('--tmpfs=/workspace:rw,exec,nosuid,nodev,uid=65534,gid=65534,mode=0755,size=256m'));
+  assert.ok(data.args.includes('/runner/bootstrap.cjs'));
+
+  // Exercise the trusted bootstrap with a fake filesystem and fake child; no
+  // candidate code is run on the host. Writes must precede test execution.
+  const calls = [];
+  const modes = { '/workspace/a.test.js': 0o444, '/workspace/script': 0o555,
+    '/workspace/nested': 0o555, '/workspace/nested/file': 0o444 };
+  const fakeFs = {
+    cpSync: (...args) => calls.push(['copy', ...args]),
+    readdirSync: (dir) => (dir === '/workspace' ? ['a.test.js', 'script', 'nested'] : ['file']).map((name) => ({ name })),
+    lstatSync: (item) => ({ mode: modes[item], isDirectory: () => item === '/workspace/nested', isFile: () => item !== '/workspace/nested' }),
+    chmodSync: (item, mode) => calls.push(['chmod', item, mode]),
+  };
+  let exitCode;
+  vm.runInNewContext(data.bootstrap, {
+    require: (name) => name === 'node:fs' ? fakeFs : name === 'node:path' ? path :
+      name === 'node:os' ? { constants: { signals: {} } } :
+        { spawnSync: (...args) => { calls.push(['spawn', ...args]); return { status: 1 }; } },
+    process: { argv: ['node', 'bootstrap', '--test'], exit: (code) => { exitCode = code; } },
+    console: { error: () => assert.fail('bootstrap failed') },
+  });
+  assert.deepEqual(calls[0].slice(0, 3), ['copy', '/input', '/workspace']);
+  assert.deepEqual(calls.filter(([kind]) => kind === 'chmod').map(([, item, mode]) => [item, mode]), [
+    ['/workspace/a.test.js', 0o644], ['/workspace/script', 0o755],
+    ['/workspace/nested', 0o755], ['/workspace/nested/file', 0o644],
+  ]);
+  assert.equal(calls.at(-1)[0], 'spawn');
+  assert.equal(calls.at(-1)[1], '/usr/local/bin/node');
+  assert.equal(exitCode, 1);
   for (const arg of ['--pull=never', '--network=none', '--read-only', '--user=65534:65534', '--cap-drop=ALL',
     '--security-opt=no-new-privileges', '--memory=512m', '--cpus=1', '--pids-limit=128', '--test-name-pattern=works.*', 'NIGHTSHIFT_RUN_INDEX=3']) assert.ok(data.args.includes(arg), arg);
   assert.ok(data.args.includes('node:22.18.0-bookworm-slim@sha256:752ea8a2f758c34002a0461bd9f1cee4f9a3c36d48494586f60ffce1fc708e0e'));
@@ -79,9 +117,22 @@ test('rejects candidate symlinks, leaked environment credentials and escaping fi
   await assert.rejects(lstat(record), { code: 'ENOENT' });
 });
 
+test('does not expose Docker cleanup stderr on failure', async (t) => {
+  const { target } = await fixture(t, 0, 1);
+  await assert.rejects(runContainerTests({ target }), (error) => {
+    assert.match(error.message, /cleanup failed/);
+    assert.doesNotMatch(error.message, /synthetic-secret/);
+    return true;
+  });
+});
+
 test('fails closed when Docker cannot launch the container', async (t) => {
   const { target } = await fixture(t, 125);
-  await assert.rejects(runContainerTests({ target }), /Docker runner failed \(125\)/);
+  await assert.rejects(runContainerTests({ target }), (error) => {
+    assert.match(error.message, /Docker runner failed \(125\)/);
+    assert.doesNotMatch(error.message, /synthetic-secret/);
+    return true;
+  });
   process.env.NIGHTSHIFT_DOCKER_BIN = 'docker';
   await assert.rejects(runContainerTests({ target }), /absolute path/);
 });
