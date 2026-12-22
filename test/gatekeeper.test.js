@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gatekeeper } from '../src/gatekeeper.js';
@@ -138,6 +138,50 @@ test('bounds stuck operations and does not leak errors or secrets', async () => 
   assert.equal((await gatekeeper(f.args)).verdict, 'unavailable');
 });
 
+test('reports sanitized failure stages and HTTP statuses without disclosing errors', async () => {
+  for (const [command, expected] of [['rev-parse', 'repository validation'],
+    ['ls-remote', 'git authentication'], ['push', 'branch push']]) {
+    const f = fixture();
+    const git = f.args.git;
+    f.args.git = async (args, options) => {
+      if (args[0] === command) throw Object.assign(new Error('secret-github secret-sonar'), { code: 'EACCES' });
+      return git(args, options);
+    };
+    const output = await gatekeeper(f.args);
+    assert.equal(output.reason, `Gatekeeper ${expected}: permission denied`);
+    assert.doesNotMatch(JSON.stringify(output), /secret|Authorization/);
+  }
+  for (const [kind, expected, status] of [['lookup', 'PR lookup', 403],
+    ['create', 'PR creation', 403], ['sonar', 'SonarCloud API lookup', 401]]) {
+    const f = fixture({ existing: kind !== 'create' });
+    const fetch = f.args.fetch;
+    f.args.fetch = async (url, init) => {
+      const parsed = new URL(url);
+      if ((kind === 'lookup' && parsed.pathname.endsWith('/pulls') && !init.method) ||
+          (kind === 'create' && init.method === 'POST') ||
+          (kind === 'sonar' && parsed.hostname === 'sonarcloud.io')) {
+        return { ok: false, status, json: async () => { throw new Error('secret-github secret-sonar'); } };
+      }
+      return fetch(url, init);
+    };
+    const output = await gatekeeper(f.args);
+    assert.equal(output.reason, `Gatekeeper ${expected}: HTTP ${status}`);
+    assert.doesNotMatch(JSON.stringify(output), /secret|Authorization/);
+    if (kind === 'lookup') assert.equal(f.calls.some((call) => call[2] === 'POST'), false);
+  }
+});
+
+test('retains HTTP 422 when PR creation cannot be reconciled', async () => {
+  const f = fixture({ existing: false });
+  const fetch = f.args.fetch;
+  f.args.fetch = async (url, init) => init.method === 'POST'
+    ? { ok: false, status: 422 }
+    : fetch(url, init);
+  const output = await gatekeeper(f.args);
+  assert.equal(output.reason, 'Gatekeeper PR creation: HTTP 422');
+  assert.equal(output.verdict, 'unavailable');
+});
+
 test('HTTPS git authentication uses a one-use socket, not argv or inherited credentials', async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'gate-git-'));
   const oldPath = process.env.PATH;
@@ -145,15 +189,20 @@ test('HTTPS git authentication uses a one-use socket, not argv or inherited cred
   const oldSha = process.env.GATE_TEST_SHA;
   const oldGithub = process.env.GITHUB_TOKEN;
   const oldSonar = process.env.SONAR_TOKEN;
+  const oldTmp = process.env.TMPDIR;
   t.after(async () => {
     process.env.PATH = oldPath;
     if (oldLog === undefined) delete process.env.GATE_TEST_LOG; else process.env.GATE_TEST_LOG = oldLog;
     if (oldSha === undefined) delete process.env.GATE_TEST_SHA; else process.env.GATE_TEST_SHA = oldSha;
     if (oldGithub === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = oldGithub;
     if (oldSonar === undefined) delete process.env.SONAR_TOKEN; else process.env.SONAR_TOKEN = oldSonar;
+    if (oldTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = oldTmp;
     await rm(dir, { recursive: true, force: true });
   });
   await writeFile(path.join(dir, 'git'), `#!/usr/bin/env node\nconst fs = require('node:fs');\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\nconst network = args[0] === 'push' || args[0] === 'ls-remote';\nlet authenticated = false;\nlet reused = false;\nif (network) {\n  const ask = () => spawnSync(process.env.GIT_ASKPASS, ['Password for https://github.com:'], { encoding: 'utf8' });\n  authenticated = ask().stdout === 'secret-github\\n';\n  reused = ask().status === 0;\n}\nfs.appendFileSync(process.env.GATE_TEST_LOG, JSON.stringify({args, env: process.env, authenticated, reused}) + '\\n');\nif (args[0] === 'rev-parse') console.log(process.env.GATE_TEST_SHA);\nif (args[0] === 'remote') console.log('https://github.com/acme/repo.git');\n`, { mode: 0o700 });
+  const longTmp = path.join(dir, 'long-temp-directory-'.repeat(6));
+  await mkdir(longTmp);
+  process.env.TMPDIR = longTmp;
   process.env.PATH = `${dir}${path.delimiter}${oldPath}`;
   process.env.GATE_TEST_LOG = path.join(dir, 'git.json');
   process.env.GATE_TEST_SHA = sha;
@@ -169,6 +218,7 @@ test('HTTPS git authentication uses a one-use socket, not argv or inherited cred
     assert.equal('SONAR_TOKEN' in entry.env, false);
     assert.doesNotMatch(JSON.stringify(entry), /secret-github|secret-sonar|fake-(?:github|sonar)-token-9281/);
     if (entry.args[0] === 'push' || entry.args[0] === 'ls-remote') {
+      assert.ok(Buffer.byteLength(entry.env.NIGHTSHIFT_GATE_SOCKET) < 100);
       assert.equal(entry.env.GIT_CONFIG_KEY_0, 'credential.helper');
       assert.equal(entry.env.GIT_CONFIG_VALUE_0, '');
       assert.equal(entry.authenticated, true);

@@ -17,7 +17,10 @@ const defaultGit = async (args, { cwd, signal, token, https }) => {
 
   // Give Git's askpass helper the token once over a private local socket. Git
   // and its hooks inherit neither the token nor an authorization header.
-  const dir = await mkdtemp(path.join(tmpdir(), 'gate-auth-'));
+  // Unix socket paths are short (notably on macOS). A long TMPDIR can cause
+  // listen to truncate the path, leaving chmod and askpass targeting no socket.
+  const tempRoot = Buffer.byteLength(path.join(tmpdir(), 'gate-auth-XXXXXXXX', 's')) < 100 ? tmpdir() : '/tmp';
+  const dir = await mkdtemp(path.join(tempRoot, 'gate-auth-'));
   const socketPath = path.join(dir, 's');
   const wrapper = path.join(dir, 'askpass');
   const connections = new Set();
@@ -68,7 +71,21 @@ export async function gatekeeper({ branch, commit, owner = process.env.GITHUB_OW
   git = defaultGit, fetch = globalThis.fetch, sleep = defaultSleep,
 } = {}) {
   let prUrl = null;
+  let stage = 'repository validation';
   const result = (verdict, reason) => ({ verdict, reason, prUrl });
+  // Never include error messages, stderr, URLs or arbitrary error properties.
+  const classification = (error) => {
+    if (Number.isInteger(error?.status) && error.status >= 100 && error.status <= 599) {
+      return `HTTP ${error.status}`;
+    }
+    switch (error?.code || error?.cause?.code) {
+      case 'ENOENT': return 'required executable or path not found';
+      case 'EACCES': case 'EPERM': return 'permission denied';
+      case 'ENOTFOUND': case 'EAI_AGAIN': return 'DNS lookup failed';
+      case 'ECONNREFUSED': case 'ECONNRESET': case 'ETIMEDOUT': return 'network connection failed';
+      default: return 'operation failed';
+    }
+  };
   timeoutMs = Number(timeoutMs);
   pollIntervalMs = Number(pollIntervalMs);
   if (!/^[0-9a-f]{40}$/i.test(commit || '') || typeof branch !== 'string' ||
@@ -109,6 +126,7 @@ export async function gatekeeper({ branch, commit, owner = process.env.GITHUB_OW
     return body;
   }
   async function listPRs() {
+    stage = 'PR lookup';
     const matches = [];
     for (let page = 1; page <= 100; page++) {
       const query = new URLSearchParams({ state: 'all', head: `${owner}:${branch}`, base, per_page: '100', page: String(page) });
@@ -136,6 +154,7 @@ export async function gatekeeper({ branch, commit, owner = process.env.GITHUB_OW
     if (remote.includes('\n') || !remoteMatch || remoteMatch[1].toLowerCase() !== expected) return result('failed', 'Origin is not the configured GitHub repository');
     options.https = /^https:\/\//i.test(remote);
     const ref = `refs/heads/${branch}`;
+    stage = 'git authentication';
     const existingRemote = await runGit(['ls-remote', '--heads', remote, ref]);
     if (existingRemote) {
       const [sha, remoteRef, ...extra] = existingRemote.split(/\s+/);
@@ -143,12 +162,14 @@ export async function gatekeeper({ branch, commit, owner = process.env.GITHUB_OW
         return result('failed', 'Remote candidate branch does not match candidate commit');
       }
     } else {
+      stage = 'branch push';
       await runGit(['push', 'origin', `${commit}:${ref}`]);
     }
     let prs = (await listPRs()).filter(isOurPR);
     if (prs.length > 1) return result('unavailable', 'Multiple matching pull requests');
     if (!prs.length) {
       try {
+        stage = 'PR creation';
         const created = await request(`${ghRoot}/pulls`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
           body: JSON.stringify({ title: `Night Shift: ${branch}`, head: branch, base }) });
         if (!isOurPR(created) || created.state !== 'open') throw new Error('Invalid created PR');
@@ -157,13 +178,14 @@ export async function gatekeeper({ branch, commit, owner = process.env.GITHUB_OW
         // A concurrent worker or a crash after creation may have won the race.
         if (error.status !== 422) throw error;
         prs = (await listPRs()).filter(isOurPR);
-        if (prs.length !== 1) throw new Error('Unable to reconcile pull request');
+        if (prs.length !== 1) { stage = 'PR creation'; throw error; }
       }
     }
     const number = prs[0].number;
     prUrl = `https://github.com/${owner}/${repo}/pull/${number}`;
     if (prs[0].state !== 'open') return result('unavailable', 'Existing pull request is not open');
     const verifyHead = async () => {
+      stage = 'PR lookup';
       const current = await request(`${ghRoot}/pulls/${number}`, { headers });
       return isOurPR(current) && current.state === 'open' && current.number === number && current.head.sha?.toLowerCase() === commit;
     };
@@ -172,6 +194,7 @@ export async function gatekeeper({ branch, commit, owner = process.env.GITHUB_OW
     sonarUrl.searchParams.set('project', sonarProject);
     const sonarHeaders = { Authorization: `Bearer ${sonarToken}` };
     for (;;) {
+      stage = 'SonarCloud API lookup';
       const data = await request(sonarUrl.toString(), { headers: sonarHeaders });
       if (!Array.isArray(data.pullRequests)) return result('unavailable', 'Invalid SonarCloud pull request response');
       const entries = data.pullRequests.filter((item) => item.key === String(number));
@@ -191,8 +214,9 @@ export async function gatekeeper({ branch, commit, owner = process.env.GITHUB_OW
   }
   try {
     return await Promise.race([run(), timeout]);
-  } catch {
-    return expired ? result('timed_out', 'Gatekeeper timed out') : result('unavailable', 'Gatekeeper operation unavailable');
+  } catch (error) {
+    return expired ? result('timed_out', `Gatekeeper timed out during ${stage}`)
+      : result('unavailable', `Gatekeeper ${stage}: ${classification(error)}`);
   } finally {
     clearTimeout(timer);
     controller.abort();
