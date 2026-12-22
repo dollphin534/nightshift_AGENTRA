@@ -12,6 +12,13 @@ const exec = promisify(execFile);
 const defaultGit = async (args, { cwd, signal, token, https }) => {
   assertNoCredentials([args, cwd], [token]);
   const env = { ...isolatedEnv(process.env, [token]), GIT_TERMINAL_PROMPT: '0' };
+  // Git hooks run as the host user and inherit the askpass socket. Disable
+  // them for every gate operation without overriding configured helpers.
+  const configCount = env.GIT_CONFIG_COUNT === undefined ? 0 : Number(env.GIT_CONFIG_COUNT);
+  if (!Number.isSafeInteger(configCount) || configCount < 0 || configCount > 1024) throw new Error('Invalid Git configuration environment');
+  env.GIT_CONFIG_COUNT = String(configCount + 1);
+  env[`GIT_CONFIG_KEY_${configCount}`] = 'core.hooksPath';
+  env[`GIT_CONFIG_VALUE_${configCount}`] = '/dev/null';
   const run = async () => (await exec('git', args, { cwd, signal, env, maxBuffer: 1024 * 1024 })).stdout.trim();
   if (!https || (args[0] !== 'push' && args[0] !== 'ls-remote')) return run();
 
@@ -164,7 +171,10 @@ export async function gatekeeper({ branch, commit, owner = process.env.GITHUB_OW
       }
     } else {
       stage = 'branch push';
-      await runGit(['push', 'origin', `${commit}:${ref}`]);
+      // An empty expected value makes this a create-only update. In particular,
+      // reject even a fast-forward if another writer created the ref after our
+      // ls-remote. The lease cannot authorize updating an existing ref.
+      await runGit(['push', `--force-with-lease=${ref}:`, 'origin', `${commit}:${ref}`]);
     }
     let prs = (await listPRs()).filter(isOurPR);
     if (prs.length > 1) return result('unavailable', 'Multiple matching pull requests');

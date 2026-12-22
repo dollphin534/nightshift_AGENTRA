@@ -50,11 +50,41 @@ test('pushes immutable SHA without force, creates PR and verifies matching Sonar
   const output = await gatekeeper(f.args);
   assert.deepEqual(output, { verdict: 'passed', reason: 'SonarCloud quality gate passed for candidate commit',
     prUrl: 'https://github.com/acme/repo/pull/17' });
-  assert.deepEqual(f.calls.find((c) => c[1] === 'push'), ['git', 'push', 'origin', `${sha}:refs/heads/${branch}`]);
+  assert.deepEqual(f.calls.find((c) => c[1] === 'push'),
+    ['git', 'push', `--force-with-lease=refs/heads/${branch}:`, 'origin', `${sha}:refs/heads/${branch}`]);
   assert.equal(f.calls.filter((c) => c[2] === 'POST').length, 1);
   assert.equal(f.calls.filter((c) => c[1]?.endsWith('/pulls/17')).length, 2);
   const sonarCall = f.calls.find((c) => c[1]?.includes('sonarcloud.io'));
   assert.equal(new URL(sonarCall[1]).searchParams.get('project'), 'project');
+});
+
+test('create-only lease rejects a concurrently created fast-forwardable ref', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'gate-lease-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const remote = path.join(dir, 'remote.git');
+  const work = path.join(dir, 'work');
+  const templates = path.join(dir, 'templates');
+  await mkdir(templates);
+  const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null', GIT_TEMPLATE_DIR: templates };
+  execFileSync('git', ['init', '--bare', '--quiet', remote], { env });
+  execFileSync('git', ['init', '--quiet', work], { env });
+  const git = (...args) => execFileSync('git', args, { cwd: work, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('config', 'user.name', 'Gate test');
+  git('config', 'user.email', 'gate-test@example.invalid');
+  git('commit', '--quiet', '--allow-empty', '-m', 'ancestor');
+  const ancestor = git('rev-parse', 'HEAD');
+  git('commit', '--quiet', '--allow-empty', '-m', 'candidate');
+  const candidate = git('rev-parse', 'HEAD');
+  const ref = `refs/heads/${branch}`;
+  assert.equal(git('ls-remote', '--heads', remote, ref), '');
+  git('push', '--quiet', remote, `${ancestor}:${ref}`);
+  git('merge-base', '--is-ancestor', ancestor, candidate);
+  assert.throws(() => git('push', `--force-with-lease=${ref}:`, remote, `${candidate}:${ref}`));
+  assert.equal(git('ls-remote', '--heads', remote, ref).split(/\s+/)[0], ancestor);
+  const newRef = 'refs/heads/fresh';
+  git('push', '--quiet', `--force-with-lease=${newRef}:`, remote, `${candidate}:${newRef}`);
+  assert.equal(git('ls-remote', '--heads', remote, newRef).split(/\s+/)[0], candidate);
 });
 
 test('reuses PR after a crash and reconciles a concurrent creation', async () => {
@@ -223,10 +253,65 @@ test('HTTPS git authentication uses a one-use socket, not argv or inherited cred
       assert.notEqual(entry.env.GIT_CONFIG_KEY_0, 'credential.helper');
       assert.equal(entry.authenticated, true);
       assert.equal(entry.reused, false);
-    } else {
-      assert.equal(entry.env.GIT_CONFIG_KEY_0, undefined);
     }
+    assert.equal(entry.env.GIT_CONFIG_KEY_0, 'core.hooksPath');
+    assert.equal(entry.env.GIT_CONFIG_VALUE_0, '/dev/null');
   }
+});
+
+test('gatekeeper push disables a configured host hook without discarding inherited Git configuration', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'gate-hooks-'));
+  const repo = path.join(dir, 'repo');
+  const remote = path.join(dir, 'remote.git');
+  const bin = path.join(dir, 'bin');
+  const hooks = path.join(dir, 'hooks');
+  const marker = path.join(dir, 'hook-ran');
+  await Promise.all([mkdir(repo), mkdir(bin), mkdir(hooks)]);
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const setupEnv = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid' };
+  const git = (...args) => execFileSync(realGit, ['-C', repo, ...args], { env: setupEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  execFileSync(realGit, ['init', '--bare', '--quiet', remote], { env: setupEnv });
+  git('init', '--quiet');
+  git('commit', '--quiet', '--allow-empty', '-m', 'base');
+  const commit = git('rev-parse', 'HEAD');
+  await writeFile(path.join(hooks, 'pre-push'), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o700 });
+  git('config', 'core.hooksPath', hooks);
+  git('push', '--quiet', remote, `${commit}:refs/heads/hook-probe`);
+  assert.equal((await readFile(marker, 'utf8')), '');
+  await rm(marker);
+  await writeFile(path.join(bin, 'git'), `#!/usr/bin/env node
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args[0] === 'rev-parse') console.log(process.env.GATE_TEST_SHA);
+if (args[0] === 'remote') console.log('https://github.com/acme/repo.git');
+if (args[0] === 'push') {
+  const result = spawnSync(process.env.GATE_REAL_GIT, ['-C', process.env.GATE_REPO, 'push', args[1], process.env.GATE_REMOTE, args[3]], { stdio: 'ignore' });
+  process.exit(result.status ?? 1);
+}
+`, { mode: 0o700 });
+  const keys = ['PATH', 'GATE_TEST_SHA', 'GATE_REAL_GIT', 'GATE_REPO', 'GATE_REMOTE',
+    'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'];
+  const old = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  t.after(async () => {
+    for (const key of keys) {
+      if (old[key] === undefined) delete process.env[key]; else process.env[key] = old[key];
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  Object.assign(process.env, { PATH: `${bin}${path.delimiter}${old.PATH}`, GATE_TEST_SHA: commit,
+    GATE_REAL_GIT: realGit, GATE_REPO: repo, GATE_REMOTE: remote,
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.useConfigOnly', GIT_CONFIG_VALUE_0: 'false' });
+  const f = fixture();
+  delete f.args.git;
+  f.args.commit = commit;
+  f.args.timeoutMs = 5000;
+  // Stop after the real push; this test does not make HTTP requests.
+  f.args.fetch = async () => { throw new Error('stop after push'); };
+  assert.match((await gatekeeper(f.args)).reason, /PR lookup/);
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+  assert.equal(git('ls-remote', '--heads', remote, `refs/heads/${branch}`).split(/\s+/)[0], commit);
 });
 
 test('HTTPS push preserves an existing Git credential helper before token fallback', async (t) => {
@@ -292,7 +377,7 @@ if (args[0] === 'ls-remote' || args[0] === 'push') {
     assert.equal(call.absolute && call.executable && call.helperAbsolute, true);
     assert.doesNotMatch(JSON.stringify(call), /existing-fake-credential|secret-github|secret-sonar/);
   }
-  assert.deepEqual(calls[1].args, ['push', 'origin', `${sha}:refs/heads/${branch}`]);
+  assert.deepEqual(calls[1].args, ['push', `--force-with-lease=refs/heads/${branch}:`, 'origin', `${sha}:refs/heads/${branch}`]);
 });
 
 test('a late operation cannot continue to push after timeout', async () => {

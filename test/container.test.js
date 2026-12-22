@@ -30,7 +30,7 @@ const mount = args[args.indexOf('--mount') + 1];
 const root = mount.match(/src=([^,]+),/)[1];
 const runner = args[args.lastIndexOf('--mount') + 1].match(/src=([^,]+),/)[1];
 function files(dir, rel = '') { return fs.readdirSync(dir, {withFileTypes:true}).flatMap(e => e.isDirectory() ? files(path.join(dir,e.name),path.join(rel,e.name)) : [[path.join(rel,e.name),fs.readFileSync(path.join(dir,e.name),'utf8')]]); }
-fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({args, env:process.env, root, files:files(root), modes:Object.fromEntries(files(root).map(([name]) => [name, fs.statSync(path.join(root,name)).mode & 0o777])), bootstrap:fs.readFileSync(path.join(runner,'bootstrap.cjs'),'utf8')}));
+fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({args, env:process.env, root, baseMode:fs.statSync(path.dirname(root)).mode & 0o777, files:files(root), modes:Object.fromEntries(files(root).map(([name]) => [name, fs.statSync(path.join(root,name)).mode & 0o777])), bootstrap:fs.readFileSync(path.join(runner,'bootstrap.cjs'),'utf8')}));
 process.stdout.write(JSON.stringify({type:'test:pass',data:{name:'works',file:'/workspace/a.test.js'}})+'\\n');
 process.stderr.write(${exit === 125 ? "'synthetic-secret-very-long'" : "'diagnostic'"});
 process.exit(${exit});
@@ -65,6 +65,7 @@ test('runs a filtered snapshot with fixed security settings and maps reporter fi
   const data = JSON.parse(await readFile(record, 'utf8'));
   assert.deepEqual(data.files, [['a.test.js', 'test source'], ['script', '#!/bin/sh\n']]);
   assert.deepEqual(data.modes, { 'a.test.js': 0o444, script: 0o555 });
+  assert.equal(data.baseMode, 0o700, 'host snapshot parent must remain private');
   const mounts = data.args.flatMap((arg, index) => arg === '--mount' ? [data.args[index + 1]] : []);
   assert.equal(mounts.length, 2);
   assert.ok(mounts[0].includes('dst=/input,readonly'));
@@ -125,6 +126,54 @@ test('rejects candidate symlinks, leaked environment credentials and escaping fi
   await rm(path.join(target, 'accidental.txt'));
   await assert.rejects(runContainerTests({ target, testFile: '../outside' }), /inside target/);
   await assert.rejects(runContainerTests({ target, runIndex: 0 }), /positive integer/);
+  await assert.rejects(lstat(record), { code: 'ENOENT' });
+});
+
+test('accepts dependency-free manifests and rejects unsupported dependencies before Docker runs', async (t) => {
+  const { target, record } = await fixture(t);
+  const manifest = path.join(target, 'package.json');
+  await writeFile(manifest, JSON.stringify({ name: 'fixture', dependencies: {}, devDependencies: {} }));
+  await runContainerTests({ target });
+  await rm(record);
+  for (const value of [
+    { dependencies: { example: '1.0.0' } },
+    { devDependencies: { example: '1.0.0' } },
+    { optionalDependencies: { example: '1.0.0' } },
+    { peerDependencies: { example: '1.0.0' } },
+    { workspaces: ['packages/*'] },
+  ]) {
+    await writeFile(manifest, JSON.stringify(value));
+    await assert.rejects(runContainerTests({ target }), /not supported/);
+    await assert.rejects(lstat(record), { code: 'ENOENT' });
+  }
+  await writeFile(manifest, '{invalid');
+  await assert.rejects(runContainerTests({ target }), /Invalid package manifest/);
+  await writeFile(manifest, '{}');
+  await mkdir(path.join(target, 'node_modules'));
+  await assert.rejects(runContainerTests({ target }), /External dependency layout/);
+  await assert.rejects(lstat(record), { code: 'ENOENT' });
+});
+
+test('oracle checks the same complete snapshot that Docker receives', async (t) => {
+  const { target, record } = await fixture(t);
+  await mkdir(path.join(target, 'src'));
+  await mkdir(path.join(target, 'test'));
+  for (const file of ['package.json', 'src/helpers.js', 'test/example.test.js']) {
+    let data = await readFile(new URL(`../target/${file}`, import.meta.url), 'utf8');
+    if (file === 'test/example.test.js') {
+      data = data.replace('const operations = Math.random() < 0.5 ? [setup, check] : [check, setup];',
+        'const operations = [setup, check];');
+    }
+    await writeFile(path.join(target, file), data);
+  }
+  const oracle = { test: 'setup precedes the order-dependent check', file: 'test/example.test.js' };
+  await runContainerTests({ target, oracle });
+  await rm(record);
+  await writeFile(path.join(target, 'test', 'forged.js'), 'console.log("forged result")');
+  await assert.rejects(runContainerTests({ target, oracle }), /Oracle snapshot does not match/);
+  await assert.rejects(lstat(record), { code: 'ENOENT' });
+  await rm(path.join(target, 'test', 'forged.js'));
+  await assert.rejects(runContainerTests({ target, oracle: { ...oracle, test: 'wrong' } }), /Oracle selected test/);
   await assert.rejects(lstat(record), { code: 'ENOENT' });
 });
 

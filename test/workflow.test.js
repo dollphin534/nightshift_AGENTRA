@@ -125,9 +125,9 @@ test('the PR gate runs only after local approval and controls whether the fix is
   } }), /crash after gate/);
   const skipped = [];
   const resumed = await runCrew({ ...replay, onSkip: (name) => skipped.push(name) });
-  assert.equal(replayCalls, 1);
+  assert.equal(replayCalls, 2);
   assert.equal(resumed.results[0].kept, true);
-  assert.ok(skipped.some((name) => name.includes(':gate:race')));
+  assert.ok(!skipped.some((name) => name.includes(':gate:race')));
   for (const [name, override] of [
     ['guard', { guardFix: async () => ({ ok: false }) }],
     ['review', { agents: { ...options.agents, review: async () => ({ verdict: 'reject' }) } }],
@@ -137,6 +137,39 @@ test('the PR gate runs only after local approval and controls whether the fix is
     assert.equal(result.results[0].sonar.verdict, 'not_run');
     assert.equal(result.results[0].kept, false);
   }
+});
+
+test('resuming an incomplete cycle revalidates the gate and can recover from another interruption', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nightshift-gate-revalidate-'));
+  const previousHome = process.env.OMEGA_HOME;
+  process.env.OMEGA_HOME = path.join(dir, 'omega');
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.OMEGA_HOME; else process.env.OMEGA_HOME = previousHome;
+    await rm(dir, { recursive: true, force: true });
+  });
+  let gateCalls = 0;
+  let fixCalls = 0;
+  let liveVerdict = 'passed';
+  const gateArgs = [];
+  const options = { runId: 'revalidate', runsDir: dir, logFile: path.join(dir, 'log'),
+    maxHours: 1, maxCycles: 1, pauseSeconds: 0, sonarRequired: true,
+    huntTests: async () => ({ flaky: [{ test: 'race', file: 'test.js' }] }),
+    agents: { diagnose: async () => ({}), review: async () => ({ verdict: 'approve' }) },
+    fixTest: async () => { fixCalls++; return { ok: true, branch: 'candidate' }; },
+    guardFix: async () => ({ ok: true, diff: 'safe', commit: 'verified-commit' }),
+    prove: async () => ({ runs: 20, failures: 0 }),
+    runGate: async (args) => { gateCalls++; gateArgs.push(args); return { verdict: liveVerdict, reason: 'live', prUrl: 'https://example.test/pr/1' }; },
+  };
+  const crash = { onStep(name) { if (name.includes(':gate:race')) throw new Error('interrupted'); } };
+  await assert.rejects(runCrew({ ...options, ...crash }), /interrupted/);
+  liveVerdict = 'failed'; // The PR head or the gate can change after the checkpoint.
+  await assert.rejects(runCrew({ ...options, ...crash }), /interrupted/);
+  const result = await runCrew(options);
+  assert.equal(gateCalls, 3);
+  assert.equal(fixCalls, 1);
+  assert.deepEqual(gateArgs, [gateArgs[0], gateArgs[0], gateArgs[0]]);
+  assert.equal(result.results[0].sonar.verdict, 'failed');
+  assert.equal(result.results[0].kept, false);
 });
 
 test('credential-bearing step data and errors never enter logs, reports or checkpoints', async (t) => {
@@ -171,17 +204,32 @@ test('default fixer and guard resume a real committed fix and proof', async (t) 
   const dir = await mkdtemp(path.join(tmpdir(), 'crew-real-fix-'));
   const repo = path.join(dir, 'repo');
   const target = path.join(repo, 'target');
-  const testFile = path.join(target, 'race.test.cjs');
-  await mkdir(target, { recursive: true });
+  const testFile = path.join(target, 'test', 'example.test.js');
+  await mkdir(path.join(target, 'src'), { recursive: true });
+  await mkdir(path.join(target, 'test'), { recursive: true });
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', env: { ...process.env,
     GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
     GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid' } }).trim();
   git('init', '-q');
-  const original = "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('race', () => {\n  const n = Math.random();\n  assert.equal(n, 1);\n});\n";
+  const original = await readFile(new URL('../target/test/example.test.js', import.meta.url), 'utf8');
   await writeFile(testFile, original);
+  for (const file of ['package.json', 'src/helpers.js']) {
+    await writeFile(path.join(target, file), await readFile(new URL(`../target/${file}`, import.meta.url)));
+  }
   git('add', '.'); git('commit', '-qm', 'base');
   const executable = path.join(dir, 'tirion');
-  await writeFile(executable, `#!/usr/bin/env node\nconst fs = require('node:fs');\nfs.appendFileSync(process.env.FIX_CALLS, 'x');\nprocess.stdout.write('diff --git a/target/race.test.cjs b/target/race.test.cjs\\n--- a/target/race.test.cjs\\n+++ b/target/race.test.cjs\\n@@ -3,4 +3,4 @@\\n test(\\'race\\', () => {\\n-  const n = Math.random();\\n+  const n = 1;\\n   assert.equal(n, 1);\\n });\\n');\n`);
+  const patch = 'diff --git a/target/test/example.test.js b/target/test/example.test.js\n' +
+    '--- a/target/test/example.test.js\n+++ b/target/test/example.test.js\n' +
+    '@@ -32,7 +32,7 @@\n' +
+    '   let initialized = false;\n' +
+    '   const setup = () => { initialized = true; };\n' +
+    '   const check = () => { assert.equal(initialized, true); };\n' +
+    '-  const operations = Math.random() < 0.5 ? [setup, check] : [check, setup];\n' +
+    '+  const operations = [setup, check];\n' +
+    '   for (const operation of operations) {\n' +
+    '     await t.test(operation === setup ? \'setup\' : \'check\', operation);\n' +
+    '   }\n';
+  await writeFile(executable, `#!/usr/bin/env node\nconst fs = require('node:fs');\nfs.appendFileSync(process.env.FIX_CALLS, 'x');\nprocess.stdout.write(${JSON.stringify(patch)});\n`);
   await chmod(executable, 0o755);
   const previous = {};
   for (const [key, value] of Object.entries({ TARGET_DIR: target, TIRION_BIN: executable,
@@ -194,7 +242,7 @@ test('default fixer and guard resume a real committed fix and proof', async (t) 
     }
     await rm(dir, { recursive: true, force: true });
   });
-  const finding = { test: 'race', file: testFile, runs: 2, passes: 1, fails: 1 };
+  const finding = { test: 'setup precedes the order-dependent check', file: testFile, runs: 2, passes: 1, fails: 1 };
   const options = { runId: 'real-defaults', runsDir: path.join(dir, 'runs'), logFile: path.join(dir, 'log'),
     maxHours: 1, maxCycles: 1, pauseSeconds: 0,
     huntTests: async () => ({ flaky: [finding], stable: [], broken: [] }),
@@ -202,7 +250,7 @@ test('default fixer and guard resume a real committed fix and proof', async (t) 
     runGate: async () => ({ verdict: 'passed', reason: 'OK', prUrl: 'https://example.test/pull/2' }),
   };
   await assert.rejects(runCrew({ ...options, onStep(name) {
-    if (name.includes(':fix:race')) throw new Error('simulated interruption');
+    if (name.includes(':fix:')) throw new Error('simulated interruption');
   } }), /simulated interruption/);
   const result = await runCrew(options);
   assert.equal(await readFile(path.join(dir, 'calls'), 'utf8'), 'x');

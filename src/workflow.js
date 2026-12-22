@@ -53,14 +53,14 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
   }, 5 * 60 * 1000);
   timer.unref();
 
-  async function step(name, identity, execute, metadata = {}) {
+  async function step(name, identity, execute, metadata = {}, { reuse = true } = {}) {
     assertNoCredentials([name, identity, metadata]);
     currentStep = name;
     const id = stepKey(runId, name, identity);
     await log(`step start ${name}`);
     try {
       const existing = await store.get(id);
-      if (existing?.status === 'succeeded') {
+      if (reuse && existing?.status === 'succeeded') {
         assertNoCredentials(existing.run.output);
         await onSkip(name);
         await log(`step end ${name} skipped=true`);
@@ -158,14 +158,14 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
         });
         let sonar = { verdict: 'not_run', reason: 'Local checks did not pass.', prUrl: null };
         if (check.kept) {
-          // Keep gate checkpoints separate so adding this step does not renumber
-          // any of the previously saved hunt, fix, or check steps.
+          // Keep gate checkpoints separate without renumbering prior steps. Gate
+          // results are snapshots: an incomplete cycle must revalidate live state.
           sonar = await step(`cycle:${cycle}:gate:${finding.test}`, identity, async () => {
             if (!check.guard.commit) return { verdict: 'unavailable', reason: 'Guard did not provide a verified commit.', prUrl: null };
             try { return await runGate({ branch: fix.branch, commit: check.guard.commit, test: finding.test,
               cwd: path.resolve(process.env.TARGET_DIR || './target') }); }
             catch { return { verdict: 'unavailable', reason: 'Gatekeeper failed.', prUrl: null }; }
-          });
+          }, {}, { reuse: false });
         }
         const kept = check.kept && (sonar.verdict === 'passed' ||
           (!sonarRequired && ['unavailable', 'timed_out', 'pending'].includes(sonar.verdict)));

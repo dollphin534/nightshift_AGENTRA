@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { validateSetupOrderCandidate } from './oracle.js';
 
 // Official Node image, pinned to an operator-verified multi-architecture digest.
 // Operators must provision this exact image locally; the runner never pulls it.
@@ -48,7 +49,8 @@ function sensitiveValues() {
     .map(([, value]) => Buffer.from(value));
 }
 
-async function snapshot(source, destination, secrets, identity) {
+async function snapshot(source, destination, secrets, identity, oracle) {
+  const records = oracle ? [] : null;
   // Python's dir_fd operations use openat/fstatat, which Node does not expose.
   // The helper receives no host environment or credential values; file bytes
   // travel only over its private pipe and are checked before being written.
@@ -70,14 +72,32 @@ async function snapshot(source, destination, secrets, identity) {
         typeof part !== 'string' || !part || part === '.' || part === '..' || part.includes('/') || part.includes('\0'))) {
         throw new Error('Invalid candidate snapshot entry');
       }
+      // Dependencies are not provisioned from the host or network. Refuse
+      // installed dependency trees instead of copying potentially unsafe links
+      // or silently running against a different set in a proof worktree.
+      if (parts.includes('node_modules')) throw new Error('External dependency layout is not supported');
       const to = path.join(destination, ...parts);
       if (record.directory) {
+        if (records) records.push({ path: parts.join('/'), type: 'directory' });
         await mkdir(to, { mode: 0o755 });
         await chmod(to, 0o755);
       } else {
         if (typeof record.data !== 'string' || typeof record.executable !== 'boolean') throw new Error('Invalid candidate snapshot entry');
         const data = Buffer.from(record.data, 'base64');
         if (secrets.some((secret) => data.includes(secret))) throw new Error('Candidate contains an environment credential');
+        if (parts.at(-1) === 'package.json') {
+          let manifest;
+          try { manifest = JSON.parse(data.toString('utf8')); }
+          catch { throw new Error('Invalid package manifest in candidate snapshot'); }
+          if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('Invalid package manifest in candidate snapshot');
+          for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+            if (manifest[field] !== undefined && (manifest[field] === null || typeof manifest[field] !== 'object' || Array.isArray(manifest[field]) || Object.keys(manifest[field]).length)) {
+              throw new Error('External dependencies are not supported');
+            }
+          }
+          if (manifest.workspaces !== undefined) throw new Error('Package workspaces are not supported');
+        }
+        if (records) records.push({ path: parts.join('/'), type: 'file', executable: record.executable, data });
         const mode = record.executable ? 0o555 : 0o444;
         await writeFile(to, data, { mode, flag: 'wx' });
         await chmod(to, mode);
@@ -88,6 +108,7 @@ async function snapshot(source, destination, secrets, identity) {
       if (diagnostic.trim() === 'symlink') throw new Error('Symlink in candidate snapshot');
       throw new Error('Candidate snapshot unavailable or changed');
     }
+    if (records) validateSetupOrderCandidate({ ...oracle, candidate: records });
   } catch (error) {
     child.kill();
     await completed;
@@ -123,7 +144,7 @@ function mapLocations(output, target) {
   }).join('\n');
 }
 
-export async function runContainerTests({ target, testName, testFile, runIndex } = {}) {
+export async function runContainerTests({ target, testName, testFile, runIndex, oracle } = {}) {
   const binary = process.env.NIGHTSHIFT_DOCKER_BIN || (process.platform === 'darwin'
     ? '/Applications/Docker.app/Contents/Resources/bin/docker' : '/usr/bin/docker');
   if (!path.isAbsolute(binary) || binary.includes('\0')) throw new Error('NIGHTSHIFT_DOCKER_BIN must be an absolute path');
@@ -149,12 +170,13 @@ export async function runContainerTests({ target, testName, testFile, runIndex }
   if (process.platform === 'darwin') env.DOCKER_HOST = `unix://${path.join(os.homedir(), '.docker/run/docker.sock')}`;
   let started = false;
   try {
-    await chmod(base, 0o711);
+    // Keep the host-side snapshot private. Docker mounts the candidate and
+    // runner directories directly, so the container need not traverse base.
     await mkdir(candidate, { mode: 0o755 });
     await mkdir(runner, { mode: 0o755 });
     await chmod(candidate, 0o755);
     await chmod(runner, 0o755);
-    await snapshot(root, candidate, sensitiveValues(), identity);
+    await snapshot(root, candidate, sensitiveValues(), identity, oracle);
     await writeFile(path.join(runner, 'reporter.mjs'), await readFile(REPORTER), { mode: 0o444 });
     await writeFile(path.join(runner, 'bootstrap.cjs'), BOOTSTRAP, { mode: 0o444 });
     await chmod(path.join(runner, 'reporter.mjs'), 0o444);

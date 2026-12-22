@@ -140,7 +140,16 @@ source. The runner fails closed if Docker, the pinned image, or the system
 no-follow, directory-relative file operations and refuses symlinks and hard
 links. Local fixer and proof Git operations disable hooks and filesystem monitors and refuse
 repositories with configured local Git filters, so a checkout cannot run those
-host commands on candidate content.
+host commands on candidate content. The offline runner supports dependency-free
+Node projects; it rejects installed `node_modules`, declared external dependencies
+and package workspaces rather than provisioning dependencies from the host or network.
+
+The protected proof oracle currently accepts only the exact canonical target and
+the setup-before-check fix (`[setup, check]`). It checks the original commit,
+candidate snapshot, selected test, and ordered setup/check outcomes on every run.
+Other tests and fixes fail closed; this is not a general-purpose proof oracle.
+It assumes the host runner, its private snapshot and Docker are not modified by a
+hostile process running as the same OS user; it does not isolate such processes.
 
 Provision the pinned official Node image before running the crew or the full
 test suite (Docker Desktop's executable may need to be added to `PATH`):
