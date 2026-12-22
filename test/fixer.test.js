@@ -27,12 +27,11 @@ const fs = require('fs');
 fs.writeFileSync(process.env.FAKE_LOG, JSON.stringify({cwd:process.cwd(), args:process.argv.slice(2), github: 'GITHUB_TOKEN' in process.env, sonar: 'SONAR_TOKEN' in process.env, home: process.env.HOME}));
 if (process.env.FAKE_FAIL) { console.error('fake failure fake-github-token-9281 fake-sonar-token-9281'); process.exit(7); }
 if (process.env.FAKE_HANG) { setInterval(() => {}, 1000); return; }
-if (process.env.FAKE_OUTSIDE) fs.writeFileSync('../outside.txt', 'outside changed\\n');
-fs.writeFileSync('race.test.js', 'fixed\\n');
-fs.writeFileSync('fresh.js', 'new file\\n');
+if (process.env.FAKE_PATCH) { process.stdout.write(Buffer.from(process.env.FAKE_PATCH, 'base64')); return; }
+process.stdout.write(process.env.FAKE_OUTSIDE ? 'diff --git a/outside.txt b/outside.txt\\n--- a/outside.txt\\n+++ b/outside.txt\\n@@ -1 +1 @@\\n-outside\\n+outside changed\\n' : 'diff --git a/target/race.test.js b/target/race.test.js\\n--- a/target/race.test.js\\n+++ b/target/race.test.js\\n@@ -1 +1 @@\\n-original\\n+fixed\\ndiff --git a/target/fresh.js b/target/fresh.js\\nnew file mode 100644\\n--- /dev/null\\n+++ b/target/fresh.js\\n@@ -0,0 +1 @@\\n+new file\\n');
 `);
   await chmod(bin, 0o755);
-  const env = { TIRION_BIN: process.env.TIRION_BIN, FAKE_LOG: process.env.FAKE_LOG, FAKE_FAIL: process.env.FAKE_FAIL, FAKE_HANG: process.env.FAKE_HANG, FAKE_OUTSIDE: process.env.FAKE_OUTSIDE,
+  const env = { TIRION_BIN: process.env.TIRION_BIN, FAKE_LOG: process.env.FAKE_LOG, FAKE_FAIL: process.env.FAKE_FAIL, FAKE_HANG: process.env.FAKE_HANG, FAKE_OUTSIDE: process.env.FAKE_OUTSIDE, FAKE_PATCH: process.env.FAKE_PATCH,
     GITHUB_TOKEN: process.env.GITHUB_TOKEN, SONAR_TOKEN: process.env.SONAR_TOKEN };
   process.env.GITHUB_TOKEN = 'fake-github-token-9281';
   process.env.SONAR_TOKEN = 'fake-sonar-token-9281';
@@ -41,6 +40,7 @@ fs.writeFileSync('fresh.js', 'new file\\n');
   delete process.env.FAKE_FAIL;
   delete process.env.FAKE_HANG;
   delete process.env.FAKE_OUTSIDE;
+  delete process.env.FAKE_PATCH;
   t.after(async () => {
     for (const [key, value] of Object.entries(env)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -70,7 +70,10 @@ test('commits new and modified files on an isolated branch and recovers after co
   assert.doesNotMatch(JSON.stringify(call.args), /fake-(?:github|sonar)-token-9281/);
   assert.deepEqual(call.args.slice(0, 1), ['--prompt']);
   assert.match(call.args[1], /timing race/);
-  assert.deepEqual(call.args.slice(2), ['--timeout', '300']);
+  assert.match(call.args[1], /UNTRUSTED INPUT/);
+  assert.match(call.args[1], /original/);
+  assert.match(call.args[1], /plain git unified diff/);
+  assert.deepEqual(call.args.slice(2), ['--deny-tool', '*', '--no-subagents', '--timeout', '300']);
   await rm(result.diffPath);
   process.env.FAKE_FAIL = '1';
   const recovered = await runFixer(f.options);
@@ -114,6 +117,26 @@ test('out-of-target changes remain in the committed diff and are rejected by the
   assert.equal(await readFile(path.join(f.repo, 'outside.txt'), 'utf8'), 'outside\n');
 });
 
+test('rejects malformed, credential-bearing, binary and traversal patches without executing candidate code', async (t) => {
+  const f = await fixture(t);
+  const patches = [
+    'not a patch\n',
+    'diff --git a/target/race.test.js b/target/race.test.js\n--- a/target/race.test.js\n+++ b/target/race.test.js\n@@ -1 +1 @@\n-original\n+fake-github-token-9281\n',
+    'diff --git a/target/race.test.js b/target/race.test.js\n--- a/target/race.test.js\n+++ b/target/race.test.js\n@@ -1 +1 @@\n-original\n+const password = "example-super-secret"\n',
+    'diff --git a/target/race.test.js b/target/race.test.js\nGIT binary patch\n@@ -1 +1 @@\n',
+    'diff --git a/../../escape b/../../escape\n--- a/../../escape\n+++ b/../../escape\n@@ -1 +1 @@\n-original\n+bad\n',
+    'diff --git a/target/race.test.js b/target/race.test.js\n--- a/target/race.test.js\n+++ b/target/race.test.js\n@@ -1 +1 @@\n-wrong\n+bad\n',
+  ];
+  for (const [attempt, patch] of patches.entries()) {
+    process.env.FAKE_PATCH = Buffer.from(patch).toString('base64');
+    const result = await runFixer({ ...f.options, attempt: attempt + 20 });
+    assert.equal(result.ok, false, `patch case ${attempt}: ${result.notes}`);
+    assert.doesNotMatch(JSON.stringify(result), /fake-github-token-9281|example-super-secret/);
+  }
+  assert.equal(await readFile(path.join(f.target, 'race.test.js'), 'utf8'), 'original\n');
+  assert.equal(git(f.repo, 'status', '--porcelain'), '');
+});
+
 test('validates absolute paths and symlink escapes; reports subprocess failures', async (t) => {
   const f = await fixture(t);
   const outside = path.join(f.repo, 'outside.txt');
@@ -136,7 +159,7 @@ test('validates absolute paths and symlink escapes; reports subprocess failures'
   assert.match(failed.notes, /fake failure/);
   assert.doesNotMatch(failed.notes, /fake-(?:github|sonar)-token-9281/);
   const call = JSON.parse(await readFile(process.env.FAKE_LOG, 'utf8'));
-  assert.deepEqual(call.args.slice(2), ['--timeout', '13']);
+  assert.deepEqual(call.args.slice(2), ['--deny-tool', '*', '--no-subagents', '--timeout', '13']);
   delete process.env.FAKE_FAIL;
   process.env.FAKE_HANG = '1';
   const timedOut = await runFixer({ ...f.options, attempt: 9, timeout: 100 });
