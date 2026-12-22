@@ -153,6 +153,36 @@ test('guard preserves setup whitespace rules and rejects long near-matches', asy
   await check([...valid, 'const d = 1;'].join('\n') + '\n', false);
 });
 
+test('guard removes tokens from every Git subprocess while preserving unrelated environment', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'guard-env-'));
+  const repo = path.join(root, 'repo');
+  const bin = path.join(root, 'bin');
+  await mkdir(repo); await mkdir(bin);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  git(repo, 'init', '-q');
+  await writeFile(path.join(repo, 'app.js'), 'one\n');
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base');
+  git(repo, 'checkout', '-qb', 'candidate');
+  await writeFile(path.join(repo, 'app.js'), 'two\n');
+  git(repo, 'commit', '-qam', 'candidate');
+  git(repo, 'checkout', '-q', '--detach', 'candidate~1');
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  await writeFile(path.join(bin, 'git'), `#!/bin/sh\nprintf '%s %s %s\\n' "\${GITHUB_TOKEN+x}" "\${SONAR_TOKEN+x}" "$ENV_UNRELATED" >> "$ENV_GIT_RECORD"\nexec "$REAL_GIT" "$@"\n`, { mode: 0o700 });
+  const values = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, REAL_GIT: realGit,
+    GITHUB_TOKEN: 'fake-github-token', SONAR_TOKEN: 'fake-sonar-token', ENV_UNRELATED: 'preserved',
+    ENV_GIT_RECORD: path.join(root, 'git.log') };
+  const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+  t.after(() => { for (const key of Object.keys(values)) {
+    if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
+  } });
+  Object.assign(process.env, values);
+  const result = await guardFix({ fix: { branch: 'candidate' }, targetDir: repo });
+  assert.equal(result.ok, true, result.notes);
+  const lines = (await readFile(values.ENV_GIT_RECORD, 'utf8')).trimEnd().split('\n');
+  assert.ok(lines.length >= 8, 'all Git operations should be observed');
+  for (const line of lines) assert.equal(line, '  preserved');
+});
+
 test('guard rejects candidate branches not directly based on HEAD', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'guard-base-'));
   t.after(() => rm(root, { recursive: true, force: true }));

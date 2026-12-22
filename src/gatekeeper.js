@@ -1,17 +1,59 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { mkdtemp, writeFile, chmod, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { isolatedEnv, assertNoCredentials } from './credentials.js';
 
 const exec = promisify(execFile);
-const defaultGit = async (args, { cwd, signal, token }) => {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
-  // Git's per-URL header is passed in the child environment, never argv or a URL.
-  if (args[0] === 'push' || args[0] === 'ls-remote') {
-    env.GIT_CONFIG_COUNT = '1';
-    env.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader';
-    env.GIT_CONFIG_VALUE_0 = `Authorization: Bearer ${token}`;
+const defaultGit = async (args, { cwd, signal, token, https }) => {
+  assertNoCredentials([args, cwd], [token]);
+  const env = { ...isolatedEnv(process.env, [token]), GIT_TERMINAL_PROMPT: '0' };
+  const run = async () => (await exec('git', args, { cwd, signal, env, maxBuffer: 1024 * 1024 })).stdout.trim();
+  if (!https || (args[0] !== 'push' && args[0] !== 'ls-remote')) return run();
+
+  // Give Git's askpass helper the token once over a private local socket. Git
+  // and its hooks inherit neither the token nor an authorization header.
+  const dir = await mkdtemp(path.join(tmpdir(), 'gate-auth-'));
+  const socketPath = path.join(dir, 's');
+  const wrapper = path.join(dir, 'askpass');
+  const connections = new Set();
+  let served = false;
+  const server = net.createServer((socket) => {
+    connections.add(socket);
+    socket.on('close', () => connections.delete(socket));
+    socket.on('error', () => {});
+    if (served) { socket.destroy(); return; }
+    served = true;
+    socket.end(`${token}\n`);
+    server.close();
+  });
+  try {
+    await writeFile(wrapper, '#!/bin/sh\nexec "$NIGHTSHIFT_GATE_NODE" "$NIGHTSHIFT_GATE_HELPER" "$@"\n', { mode: 0o700 });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+    await chmod(socketPath, 0o600);
+    Object.assign(env, {
+      GIT_ASKPASS: wrapper,
+      NIGHTSHIFT_GATE_SOCKET: socketPath,
+      NIGHTSHIFT_GATE_NODE: process.execPath,
+      NIGHTSHIFT_GATE_HELPER: fileURLToPath(new URL('./git-askpass.cjs', import.meta.url)),
+      GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
+    });
+    for (const key of Object.keys(env)) {
+      if (key.startsWith('GIT_TRACE') || key === 'GIT_CURL_VERBOSE' || key === 'NODE_DEBUG') delete env[key];
+    }
+    return await run();
+  } finally {
+    for (const socket of connections) socket.destroy();
+    if (server.listening) await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
   }
-  return (await exec('git', args, { cwd, signal, env, maxBuffer: 1024 * 1024 })).stdout.trim();
 };
 const defaultSleep = (ms, { signal }) => delay(ms, undefined, { signal });
 
@@ -38,6 +80,8 @@ export async function gatekeeper({ branch, commit, owner = process.env.GITHUB_OW
       !Number.isSafeInteger(pollIntervalMs) || pollIntervalMs <= 0 || pollIntervalMs > 2147483647) {
     return result('unavailable', 'Invalid or missing gatekeeper configuration');
   }
+  try { assertNoCredentials([branch, commit, owner, repo, base, sonarProject, cwd], [githubToken, sonarToken]); }
+  catch { return result('unavailable', 'Sensitive configuration cannot be used as an identifier'); }
   commit = commit.toLowerCase();
   const controller = new AbortController();
   let expired = false;
@@ -90,6 +134,7 @@ export async function gatekeeper({ branch, commit, owner = process.env.GITHUB_OW
     const expected = `${owner}/${repo}`.toLowerCase();
     const remoteMatch = /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([^?#]+?)(?:\.git)?\/?$/i.exec(remote);
     if (remote.includes('\n') || !remoteMatch || remoteMatch[1].toLowerCase() !== expected) return result('failed', 'Origin is not the configured GitHub repository');
+    options.https = /^https:\/\//i.test(remote);
     const ref = `refs/heads/${branch}`;
     const existingRemote = await runGit(['ls-remote', '--heads', remote, ref]);
     if (existingRemote) {

@@ -139,6 +139,34 @@ test('the PR gate runs only after local approval and controls whether the fix is
   }
 });
 
+test('credential-bearing step data and errors never enter logs, reports or checkpoints', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nightshift-secret-'));
+  const previous = { GITHUB_TOKEN: process.env.GITHUB_TOKEN, SONAR_TOKEN: process.env.SONAR_TOKEN, OMEGA_HOME: process.env.OMEGA_HOME };
+  process.env.GITHUB_TOKEN = 'fake-github-token-9281';
+  process.env.SONAR_TOKEN = 'fake-sonar-token-9281';
+  process.env.OMEGA_HOME = path.join(dir, 'omega');
+  t.after(async () => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  const options = { runsDir: dir, logFile: path.join(dir, 'log'), runId: 'secret-check',
+    maxHours: 1, maxCycles: 1, pauseSeconds: 0,
+    huntTests: async () => ({ flaky: [{ test: 'race', file: 'x', failureOutput: 'fake-github-token-9281' }], stable: [], broken: [] }) };
+  await assert.rejects(runCrew(options), /credentials detected/);
+  for (const file of ['log', 'report.md', 'workflow-runs.json']) {
+    const contents = await readFile(path.join(dir, file), 'utf8');
+    assert.doesNotMatch(contents, /fake-(?:github|sonar)-token-9281/);
+  }
+  await assert.rejects(runCrew({ ...options, runId: 'error-check',
+    huntTests: async () => { throw new Error('failure fake-sonar-token-9281'); } }), (error) => {
+      assert.doesNotMatch(error.message, /fake-sonar-token-9281/);
+      return true;
+    });
+  assert.doesNotMatch(await readFile(path.join(dir, 'log'), 'utf8'), /fake-(?:github|sonar)-token-9281/);
+});
+
 test('default fixer and guard resume a real committed fix and proof', async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'crew-real-fix-'));
   const repo = path.join(dir, 'repo');

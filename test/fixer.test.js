@@ -24,15 +24,18 @@ async function fixture(t) {
   const bin = path.join(dir, 'fake-tirion');
   await writeFile(bin, `#!/usr/bin/env node
 const fs = require('fs');
-fs.writeFileSync(process.env.FAKE_LOG, JSON.stringify({cwd:process.cwd(), args:process.argv.slice(2)}));
-if (process.env.FAKE_FAIL) { console.error('fake failure'); process.exit(7); }
+fs.writeFileSync(process.env.FAKE_LOG, JSON.stringify({cwd:process.cwd(), args:process.argv.slice(2), github: 'GITHUB_TOKEN' in process.env, sonar: 'SONAR_TOKEN' in process.env, home: process.env.HOME}));
+if (process.env.FAKE_FAIL) { console.error('fake failure fake-github-token-9281 fake-sonar-token-9281'); process.exit(7); }
 if (process.env.FAKE_HANG) { setInterval(() => {}, 1000); return; }
 if (process.env.FAKE_OUTSIDE) fs.writeFileSync('../outside.txt', 'outside changed\\n');
 fs.writeFileSync('race.test.js', 'fixed\\n');
 fs.writeFileSync('fresh.js', 'new file\\n');
 `);
   await chmod(bin, 0o755);
-  const env = { TIRION_BIN: process.env.TIRION_BIN, FAKE_LOG: process.env.FAKE_LOG, FAKE_FAIL: process.env.FAKE_FAIL, FAKE_HANG: process.env.FAKE_HANG, FAKE_OUTSIDE: process.env.FAKE_OUTSIDE };
+  const env = { TIRION_BIN: process.env.TIRION_BIN, FAKE_LOG: process.env.FAKE_LOG, FAKE_FAIL: process.env.FAKE_FAIL, FAKE_HANG: process.env.FAKE_HANG, FAKE_OUTSIDE: process.env.FAKE_OUTSIDE,
+    GITHUB_TOKEN: process.env.GITHUB_TOKEN, SONAR_TOKEN: process.env.SONAR_TOKEN };
+  process.env.GITHUB_TOKEN = 'fake-github-token-9281';
+  process.env.SONAR_TOKEN = 'fake-sonar-token-9281';
   process.env.TIRION_BIN = bin;
   process.env.FAKE_LOG = path.join(dir, 'log');
   delete process.env.FAKE_FAIL;
@@ -61,6 +64,10 @@ test('commits new and modified files on an isolated branch and recovers after co
   assert.match(await readFile(result.diffPath, 'utf8'), /fresh\.js/);
   const call = JSON.parse(await readFile(process.env.FAKE_LOG, 'utf8'));
   assert.notEqual(call.cwd, f.target);
+  assert.equal(call.github, false);
+  assert.equal(call.sonar, false);
+  assert.equal(call.home, process.env.HOME);
+  assert.doesNotMatch(JSON.stringify(call.args), /fake-(?:github|sonar)-token-9281/);
   assert.deepEqual(call.args.slice(0, 1), ['--prompt']);
   assert.match(call.args[1], /timing race/);
   assert.deepEqual(call.args.slice(2), ['--timeout', '300']);
@@ -116,6 +123,10 @@ test('validates absolute paths and symlink escapes; reports subprocess failures'
     assert.equal(result.ok, false);
     assert.match(result.notes, /inside the target/);
   }
+  const secretPrompt = await runFixer({ ...f.options, diagnosis: { notes: 'fake-github-token-9281' } });
+  assert.equal(secretPrompt.ok, false);
+  assert.match(secretPrompt.notes, /credentials detected/);
+  assert.doesNotMatch(JSON.stringify(secretPrompt), /fake-github-token-9281/);
   const invalidRuns = await runFixer({ ...f.options, runsDir: path.join(f.target, 'runs') });
   assert.equal(invalidRuns.ok, false);
   assert.match(invalidRuns.notes, /runsDir must be outside/);
@@ -123,6 +134,7 @@ test('validates absolute paths and symlink escapes; reports subprocess failures'
   const failed = await runFixer({ ...f.options, finding: { file: path.join(f.target, 'race.test.js') }, timeout: 12345 });
   assert.equal(failed.ok, false);
   assert.match(failed.notes, /fake failure/);
+  assert.doesNotMatch(failed.notes, /fake-(?:github|sonar)-token-9281/);
   const call = JSON.parse(await readFile(process.env.FAKE_LOG, 'utf8'));
   assert.deepEqual(call.args.slice(2), ['--timeout', '13']);
   delete process.env.FAKE_FAIL;

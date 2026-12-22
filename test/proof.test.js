@@ -50,6 +50,40 @@ test.skip('skipped', () => {});
   assert.equal(git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((s) => s.startsWith('worktree ')).length, 1);
 });
 
+test('proof removes tokens from Git and test runners while preserving unrelated environment', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'proof-env-'));
+  const repo = path.join(root, 'repo');
+  const bin = path.join(root, 'bin');
+  await mkdir(repo); await mkdir(bin);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  git(repo, 'init', '-q');
+  await writeFile(path.join(repo, 'env.test.cjs'), `
+    const test = require('node:test');
+    const fs = require('node:fs');
+    test('environment', () => fs.writeFileSync(process.env.ENV_RUNNER_RECORD, JSON.stringify({
+      github: Object.hasOwn(process.env, 'GITHUB_TOKEN'),
+      sonar: Object.hasOwn(process.env, 'SONAR_TOKEN'), marker: process.env.ENV_UNRELATED
+    })));
+  `);
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'fixture'); git(repo, 'branch', 'candidate');
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  await writeFile(path.join(bin, 'git'), `#!/bin/sh\nprintf '%s %s %s %s\\n' "\${GITHUB_TOKEN+x}" "\${SONAR_TOKEN+x}" "$ENV_UNRELATED" "$1" >> "$ENV_GIT_RECORD"\nexec "$REAL_GIT" "$@"\n`, { mode: 0o700 });
+  const values = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, TARGET_DIR: repo, REAL_GIT: realGit,
+    GITHUB_TOKEN: 'fake-github-token', SONAR_TOKEN: 'fake-sonar-token', ENV_UNRELATED: 'preserved',
+    ENV_GIT_RECORD: path.join(root, 'git.log'), ENV_RUNNER_RECORD: path.join(root, 'runner.json') };
+  const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+  t.after(() => { for (const key of Object.keys(values)) {
+    if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
+  } });
+  Object.assign(process.env, values);
+  assert.deepEqual(await proveFix({ test: 'environment', branch: 'candidate', runs: 1 }), { runs: 1, failures: 0 });
+  assert.deepEqual(JSON.parse(await readFile(values.ENV_RUNNER_RECORD, 'utf8')),
+    { github: false, sonar: false, marker: 'preserved' });
+  const lines = (await readFile(values.ENV_GIT_RECORD, 'utf8')).trimEnd().split('\n');
+  assert.equal(lines.length, 3, 'rev-parse, worktree add and worktree remove must be observed');
+  for (const line of lines) assert.match(line, /^  preserved (?:rev-parse|worktree)$/);
+});
+
 test('proof preserves both a test failure and a cleanup failure', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'proof-cleanup-'));
   const repo = path.join(root, 'repo');

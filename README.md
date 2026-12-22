@@ -67,7 +67,7 @@ not a semantic proof, and neither it nor the model replaces human review.
 
 After local guard, reviewer and proof checks pass, the crew pushes the verified
 candidate commit (never force-pushing) and creates or reuses an open PR; it
-never merges it. Configure the following in the ignored `.env` or environment:
+never merges it. Configure the following at runtime (see the secure setup below):
 
 ```text
 GITHUB_OWNER=dollphin534
@@ -97,9 +97,33 @@ Missing data, stale analysis, errors and timeouts never count as a pass.
 it explicitly to `false` to keep a locally proven fix when the gate is
 unavailable, pending or times out; an explicitly failed gate still rejects it.
 A closed existing PR is not recreated automatically. Each report includes the
-PR URL, verdict and reason. The gate uses the saved
-login-independent tokens; never commit `.env` or put credentials in URLs.
-To test locally without creating a PR or using AI credits, run:
+PR URL, verdict and reason. The gate uses login-independent tokens; never
+commit them or put them in URLs, prompts or candidate worktrees. Tirion and
+Omega keep their existing login/OAuth configuration; they and other unrelated
+child processes do not receive the gate tokens. HTTPS Git authentication uses
+a one-use local socket and askpass helper, not a token in command arguments or
+Git's environment. SSH push continues to use the configured SSH identity.
+
+### Secure runtime configuration
+
+Create a private environment file **outside the repository and all candidate
+worktrees**, for example `$HOME/.config/nightshift/gate.env`. Create its parent
+and file with restrictive permissions (`mkdir -p "$HOME/.config/nightshift"`,
+`chmod 700 "$HOME/.config/nightshift"`, `umask 077`), then use a private editor
+to put the configuration above into the file and `chmod 600` it. Paste tokens
+only into that file, not into commands or shell history. Keep the file separate
+from target projects, backups and shared logs. Existing environment variables
+take precedence over Node's `--env-file` values; unset stale token variables
+before starting if necessary. Run the crew directly with:
+
+```sh
+node --env-file="$HOME/.config/nightshift/gate.env" src/workflow.js
+```
+
+Alternatively provide the two token environment variables securely to the
+parent process through your deployment's secret manager. Do not export them
+globally or write them into a candidate. To test locally without creating a PR
+or using AI credits, run:
 
 ```sh
 OMEGA_MODEL= npm test
@@ -116,7 +140,7 @@ merges the PR. Set the two placeholders without putting credentials in them:
 ```sh
 CANDIDATE_BRANCH='nightshift/fix-<candidate-id>' \
 CANDIDATE_COMMIT='<verified-40-character-sha>' \
-node --env-file=.env --input-type=module <<'EOF'
+node --env-file="$HOME/.config/nightshift/gate.env" --input-type=module <<'EOF'
 import { gatekeeper } from './src/gatekeeper.js';
 const result = await gatekeeper({
   branch: process.env.CANDIDATE_BRANCH,

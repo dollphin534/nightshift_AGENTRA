@@ -4,14 +4,16 @@ import { devNull, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseResults } from './hunter.js';
+import { isolatedEnv, assertNoCredentials, redactCredentials } from './credentials.js';
 
 const reporter = fileURLToPath(new URL('./hunter-reporter.js', import.meta.url));
 
 function command(program, args, cwd, env = process.env) {
+  assertNoCredentials([program, args, cwd]);
   return new Promise((resolve, reject) => {
-    execFile(program, args, { cwd, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error && typeof error.code !== 'number' && !error.signal) return reject(error);
-      resolve({ status: error ? error.code : 0, signal: error?.signal, stdout, stderr });
+    execFile(program, args, { cwd, env: isolatedEnv(env), encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error && typeof error.code !== 'number' && !error.signal) return reject(new Error(redactCredentials(error.message)));
+      resolve({ status: error ? error.code : 0, signal: error?.signal, stdout, stderr: redactCredentials(stderr) });
     });
   });
 }
@@ -26,6 +28,7 @@ export async function proveFix({ test, branch, runs = 20 } = {}) {
   runs = Number(runs);
   if (!Number.isSafeInteger(runs) || runs < 1) throw new Error('runs must be a positive integer');
   const target = path.resolve(process.env.TARGET_DIR || './target');
+  assertNoCredentials([name, file, branch, target, reporter]);
   const relativeFile = file == null ? null : path.relative(target, path.resolve(target, file));
   if (relativeFile !== null && (!relativeFile || relativeFile === '..' || relativeFile.startsWith(`..${path.sep}`) || path.isAbsolute(relativeFile))) {
     throw new Error('test file must be inside TARGET_DIR');
@@ -56,6 +59,7 @@ export async function proveFix({ test, branch, runs = 20 } = {}) {
         `--test-reporter-destination=${devNull}`, '--test-reporter-destination=stdout',
         ...(relativeFile === null ? [] : [path.join(cwd, relativeFile)])], cwd, env);
       if (result.signal || (result.status !== 0 && result.status !== 1)) throw new Error(`Test runner failed: ${result.stderr || result.signal || result.status}`);
+      assertNoCredentials(result.stdout);
       const outcomes = parseResults(result.stdout).filter((outcome) => outcome.test === name);
       if (!outcomes.length) throw new Error(`No result for test: ${name}`);
       if (result.status !== 0 && outcomes.every((outcome) => outcome.passed)) throw new Error('Test runner failed outside selected test');

@@ -138,29 +138,45 @@ test('bounds stuck operations and does not leak errors or secrets', async () => 
   assert.equal((await gatekeeper(f.args)).verdict, 'unavailable');
 });
 
-test('HTTPS git push receives the token via a scoped environment header, never argv', async (t) => {
+test('HTTPS git authentication uses a one-use socket, not argv or inherited credentials', async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'gate-git-'));
   const oldPath = process.env.PATH;
   const oldLog = process.env.GATE_TEST_LOG;
   const oldSha = process.env.GATE_TEST_SHA;
+  const oldGithub = process.env.GITHUB_TOKEN;
+  const oldSonar = process.env.SONAR_TOKEN;
   t.after(async () => {
     process.env.PATH = oldPath;
     if (oldLog === undefined) delete process.env.GATE_TEST_LOG; else process.env.GATE_TEST_LOG = oldLog;
     if (oldSha === undefined) delete process.env.GATE_TEST_SHA; else process.env.GATE_TEST_SHA = oldSha;
+    if (oldGithub === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = oldGithub;
+    if (oldSonar === undefined) delete process.env.SONAR_TOKEN; else process.env.SONAR_TOKEN = oldSonar;
     await rm(dir, { recursive: true, force: true });
   });
-  await writeFile(path.join(dir, 'git'), `#!/usr/bin/env node\nconst fs = require('node:fs');\nconst args = process.argv.slice(2);\nif (args[0] === 'push') fs.writeFileSync(process.env.GATE_TEST_LOG, JSON.stringify({args, key: process.env.GIT_CONFIG_KEY_0, value: process.env.GIT_CONFIG_VALUE_0}));\nif (args[0] === 'rev-parse') console.log(process.env.GATE_TEST_SHA);\nif (args[0] === 'remote') console.log('https://github.com/acme/repo.git');\n`, { mode: 0o700 });
+  await writeFile(path.join(dir, 'git'), `#!/usr/bin/env node\nconst fs = require('node:fs');\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\nconst network = args[0] === 'push' || args[0] === 'ls-remote';\nlet authenticated = false;\nlet reused = false;\nif (network) {\n  const ask = () => spawnSync(process.env.GIT_ASKPASS, ['Password for https://github.com:'], { encoding: 'utf8' });\n  authenticated = ask().stdout === 'secret-github\\n';\n  reused = ask().status === 0;\n}\nfs.appendFileSync(process.env.GATE_TEST_LOG, JSON.stringify({args, env: process.env, authenticated, reused}) + '\\n');\nif (args[0] === 'rev-parse') console.log(process.env.GATE_TEST_SHA);\nif (args[0] === 'remote') console.log('https://github.com/acme/repo.git');\n`, { mode: 0o700 });
   process.env.PATH = `${dir}${path.delimiter}${oldPath}`;
   process.env.GATE_TEST_LOG = path.join(dir, 'git.json');
   process.env.GATE_TEST_SHA = sha;
+  process.env.GITHUB_TOKEN = 'fake-github-token-9281';
+  process.env.SONAR_TOKEN = 'fake-sonar-token-9281';
   const f = fixture();
   delete f.args.git;
   f.args.timeoutMs = 5000;
   assert.equal((await gatekeeper(f.args)).verdict, 'passed');
-  const logged = JSON.parse(await readFile(process.env.GATE_TEST_LOG, 'utf8'));
-  assert.equal(logged.key, 'http.https://github.com/.extraheader');
-  assert.equal(logged.value, 'Authorization: Bearer secret-github');
-  assert.doesNotMatch(JSON.stringify(logged.args), /secret-github/);
+  const logged = (await readFile(process.env.GATE_TEST_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
+  for (const entry of logged) {
+    assert.equal('GITHUB_TOKEN' in entry.env, false);
+    assert.equal('SONAR_TOKEN' in entry.env, false);
+    assert.doesNotMatch(JSON.stringify(entry), /secret-github|secret-sonar|fake-(?:github|sonar)-token-9281/);
+    if (entry.args[0] === 'push' || entry.args[0] === 'ls-remote') {
+      assert.equal(entry.env.GIT_CONFIG_KEY_0, 'credential.helper');
+      assert.equal(entry.env.GIT_CONFIG_VALUE_0, '');
+      assert.equal(entry.authenticated, true);
+      assert.equal(entry.reused, false);
+    } else {
+      assert.equal(entry.env.GIT_CONFIG_KEY_0, undefined);
+    }
+  }
 });
 
 test('a late operation cannot continue to push after timeout', async () => {

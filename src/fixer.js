@@ -5,10 +5,14 @@ import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isolatedEnv, assertNoCredentials, redactCredentials } from './credentials.js';
 
 const exec = promisify(execFile);
 const promptFile = fileURLToPath(new URL('../tirion/fix-prompt.md', import.meta.url));
-const git = (cwd, args) => exec('git', ['-C', cwd, ...args], { maxBuffer: 32 * 1024 * 1024 });
+const git = (cwd, args) => {
+  assertNoCredentials([cwd, ...args]);
+  return exec('git', ['-C', cwd, ...args], { env: isolatedEnv(), maxBuffer: 32 * 1024 * 1024 });
+};
 const inside = (relative) => relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 
 // Resolve existing ancestors too, so a not-yet-created runs directory cannot
@@ -26,6 +30,7 @@ async function resolveFuturePath(file) {
 async function saveDiff(repo, branch, diffPath) {
   const { stdout } = await git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--binary', `${branch}^`, branch, '--']);
   if (!stdout) throw new Error('Fix commit has no changes');
+  assertNoCredentials(stdout);
   const temporary = `${diffPath}.${randomBytes(8).toString('hex')}.tmp`;
   try {
     await writeFile(temporary, stdout);
@@ -51,7 +56,7 @@ async function completedBranch(repo, prefix, base, marker) {
 export async function runFixer({ test, finding, diagnosis, attempt, cycle,
   runId = process.env.RUN_ID || 'nightly', runsDir = process.env.RUNS_DIR || 'runs',
   targetDir = process.env.TARGET_DIR || './target', timeout = 300000 } = {}) {
-  const result = { test, branch: null, diffPath: null, ok: false, notes: '' };
+  const result = { test: typeof test === 'string' ? test : null, branch: null, diffPath: null, ok: false, notes: '' };
   let scratch;
   let worktree;
   let added = false;
@@ -61,6 +66,7 @@ export async function runFixer({ test, finding, diagnosis, attempt, cycle,
         typeof diagnosis?.notes !== 'string' || !runsDir || !Number.isFinite(timeout) || timeout <= 0) {
       throw new Error('test, finding.file, diagnosis.notes, runsDir and a positive timeout are required');
     }
+    assertNoCredentials([test, finding.file, diagnosis.notes, runId, runsDir, targetDir]);
     const target = await realpath(path.resolve(targetDir));
     const file = await realpath(path.resolve(target, finding.file));
     const relativeFile = path.relative(target, file);
@@ -76,7 +82,9 @@ export async function runFixer({ test, finding, diagnosis, attempt, cycle,
     const runsRelative = path.relative(target, absoluteRuns);
     if (!runsRelative || inside(runsRelative)) throw new Error('runsDir must be outside the target directory');
     await mkdir(absoluteRuns, { recursive: true });
+    assertNoCredentials([repo, target, file, absoluteRuns, prefix]);
     result.diffPath = path.join(absoluteRuns, `fix-${id}.diff`);
+    assertNoCredentials(result.diffPath);
     let branch = await completedBranch(repo, prefix, base, marker);
     if (branch) {
       await saveDiff(repo, branch, result.diffPath);
@@ -102,8 +110,9 @@ export async function runFixer({ test, finding, diagnosis, attempt, cycle,
     const instructions = await readFile(promptFile, 'utf8');
     const prompt = `${instructions}\nTARGET DIRECTORY: ${cwd}\nTEST NAME: ${test}\nTEST FILE: ${relativeFile}\n\nDIAGNOSIS:\n${diagnosis.notes}\n\nModify only files inside the target directory. Do not commit changes.`;
     try {
+      assertNoCredentials([process.env.TIRION_BIN, prompt, cwd]);
       await exec(process.env.TIRION_BIN || 'tirion', ['--prompt', prompt, '--timeout', String(Math.ceil(timeout / 1000))],
-        { cwd, timeout: timeout + 1000, maxBuffer: 32 * 1024 * 1024 });
+        { cwd, env: isolatedEnv(), timeout: timeout + 1000, maxBuffer: 32 * 1024 * 1024 });
     } catch (error) {
       if (error.killed || error.signal || error.code === 143) throw new Error('Tirion timed out or was interrupted');
       throw new Error(`Tirion failed (exit ${error.code ?? 'unknown'}): ${String(error.stderr || '').trim()}`);
@@ -114,6 +123,7 @@ export async function runFixer({ test, finding, diagnosis, attempt, cycle,
     await git(worktree, ['add', '-A', '--', '.']);
     const changed = await git(worktree, ['diff', '--cached', '--name-only']);
     if (!changed.stdout.trim()) throw new Error('Tirion completed but produced no changes');
+    assertNoCredentials((await git(worktree, ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--binary'])).stdout);
     await git(worktree, ['-c', 'user.name=Nightshift', '-c', 'user.email=nightshift@localhost',
       'commit', '-m', 'Nightshift fix', '-m', marker]);
     await saveDiff(repo, branch, result.diffPath);
@@ -121,12 +131,15 @@ export async function runFixer({ test, finding, diagnosis, attempt, cycle,
     result.ok = true;
     result.notes = 'Fix committed in an isolated worktree.';
   } catch (error) {
-    result.notes = String(error.stderr || error.message || error).trim();
+    result.test = typeof result.test === 'string' ? redactCredentials(result.test) : result.test;
+    if (result.branch) result.branch = redactCredentials(result.branch);
+    if (result.diffPath) result.diffPath = redactCredentials(result.diffPath);
+    result.notes = redactCredentials(error.stderr || error.message || error).trim();
   } finally {
     let safeToRemoveScratch = !added;
     if (added) {
       try { await git(repo, ['worktree', 'remove', '--force', '--', worktree]); safeToRemoveScratch = true; }
-      catch (error) { result.ok = false; result.notes += `; worktree cleanup failed: ${error.message}`; }
+      catch (error) { result.ok = false; result.notes += `; worktree cleanup failed: ${redactCredentials(error.message)}`; }
     }
     if (scratch && safeToRemoveScratch) await rm(scratch, { recursive: true, force: true }).catch(() => {});
   }

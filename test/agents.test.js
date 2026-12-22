@@ -10,20 +10,55 @@ test('invokes omega run with the saved-login backend and without an API key', as
   const executable = path.join(dir, 'omega');
   const previousBin = process.env.OMEGA_BIN;
   const previousKey = process.env.OPENAI_API_KEY;
+  const previousGitHub = process.env.GITHUB_TOKEN;
+  const previousSonar = process.env.SONAR_TOKEN;
+  const previousMarker = process.env.AUTH_ENV_MARKER;
   t.after(async () => {
     if (previousBin === undefined) delete process.env.OMEGA_BIN; else process.env.OMEGA_BIN = previousBin;
     if (previousKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = previousKey;
+    if (previousGitHub === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = previousGitHub;
+    if (previousSonar === undefined) delete process.env.SONAR_TOKEN; else process.env.SONAR_TOKEN = previousSonar;
+    if (previousMarker === undefined) delete process.env.AUTH_ENV_MARKER; else process.env.AUTH_ENV_MARKER = previousMarker;
     await rm(dir, { recursive: true, force: true });
   });
-  await writeFile(executable, `#!/usr/bin/env node\nconst fs = require('node:fs');\nfs.writeFileSync('args.json', JSON.stringify({ args: process.argv.slice(2), keyPresent: 'OPENAI_API_KEY' in process.env }));\nconsole.log('answer');\n`, { mode: 0o700 });
+  await writeFile(executable, `#!/usr/bin/env node\nconst fs = require('node:fs');\nfs.writeFileSync('args.json', JSON.stringify({ args: process.argv.slice(2), keyPresent: 'OPENAI_API_KEY' in process.env, github: 'GITHUB_TOKEN' in process.env, sonar: 'SONAR_TOKEN' in process.env, marker: process.env.AUTH_ENV_MARKER, home: process.env.HOME }));\nif (process.argv.includes('fail')) { console.error('fake-github-token-9281 fake-sonar-token-9281'); process.exit(7); }\nconsole.log('answer');\n`, { mode: 0o700 });
   process.env.OMEGA_BIN = executable;
   process.env.OPENAI_API_KEY = 'not-a-real-key';
+  process.env.GITHUB_TOKEN = 'fake-github-token-9281';
+  process.env.SONAR_TOKEN = 'fake-sonar-token-9281';
+  process.env.AUTH_ENV_MARKER = 'preserved-oauth-context';
   assert.equal(await askOmega('say hi', 'openai:gpt-test', dir), 'answer');
-  const { args, keyPresent } = JSON.parse(await readFile(path.join(dir, 'args.json'), 'utf8'));
+  const { args, keyPresent, github, sonar, marker, home } = JSON.parse(await readFile(path.join(dir, 'args.json'), 'utf8'));
   assert.equal(keyPresent, false);
+  assert.equal(github, false);
+  assert.equal(sonar, false);
+  assert.equal(marker, 'preserved-oauth-context');
+  assert.equal(home, process.env.HOME);
+  await assert.rejects(askOmega('fake-github-token-9281', 'openai:gpt-test', dir), /credentials detected/);
+  await assert.rejects(askOmega('fail', 'openai:gpt-test', dir), (error) => {
+    assert.doesNotMatch(error.message, /fake-(?:github|sonar)-token-9281/);
+    return true;
+  });
   assert.deepEqual(args.slice(0, 5), ['run', '--backend', 'openai', '--model', 'gpt-test']);
   assert.equal(args[args.indexOf('--input') + 1], 'say hi');
   assert.ok(args.includes('--no-mcp'));
+});
+
+test('refuses credentials in prompts and model responses', async (t) => {
+  const oldGit = process.env.GITHUB_TOKEN;
+  const oldSonar = process.env.SONAR_TOKEN;
+  process.env.GITHUB_TOKEN = 'fake-github-token-9281';
+  process.env.SONAR_TOKEN = 'fake-sonar-token-9281';
+  t.after(() => {
+    if (oldGit === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = oldGit;
+    if (oldSonar === undefined) delete process.env.SONAR_TOKEN; else process.env.SONAR_TOKEN = oldSonar;
+  });
+  let calls = 0;
+  const agents = createAgents({ model: 'example', ask: async () => { calls++; return 'fake-sonar-token-9281'; } });
+  await assert.rejects(agents.diagnose({ test: 'test', file: 'x', contents: 'fake-github-token-9281' }), /credentials detected/);
+  await assert.rejects(agents.review({ test: 'test', diff: '+fake-sonar-token-9281' }), /credentials detected/);
+  assert.equal(calls, 0);
+  await assert.rejects(agents.diagnose({ test: 'test', file: 'x', contents: 'safe' }), /credentials detected/);
 });
 
 test('agents use offline stubs when no model is configured', async () => {

@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isolatedEnv, redactCredentials } from '../src/credentials.js';
 
 // Isolate the drill from real runs and make the hunter's flaky result
 // deterministic: the fixture passes and fails on alternating invocations.
@@ -21,7 +22,7 @@ try { count = Number(fs.readFileSync(file, 'utf8')); } catch (error) {
 fs.writeFileSync(file, String(count + 1));
 test('alternating fixture', () => assert.equal(count % 2, 0));
 `);
-const env = { ...process.env, RUN_ID: `plug-${randomUUID()}`,
+const env = { ...isolatedEnv(), RUN_ID: `plug-${randomUUID()}`,
   RUNS_DIR: path.join(root, 'runs'), TARGET_DIR: target, OMEGA_MODEL: '',
   MAX_CYCLES: '1', CYCLE_PAUSE_SECONDS: '0',
   LOG_FILE: path.join(root, 'runs', 'hunt.log'), OMEGA_HOME: path.join(root, 'omega'),
@@ -29,7 +30,7 @@ const env = { ...process.env, RUN_ID: `plug-${randomUUID()}`,
 
 function run(first) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--env-file-if-exists=.env', 'src/workflow.js'], { env: { ...env,
+    const child = spawn(process.execPath, ['src/workflow.js'], { env: { ...env,
       NIGHTSHIFT_PLUG_TEST: first ? '1' : '0' }, detached: true,
     stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
@@ -53,7 +54,7 @@ function run(first) {
       clearTimeout(timer);
       if (first && killed && signal === 'SIGKILL') return resolve(output);
       if (!first && code === 0) return resolve(output);
-      reject(new Error(`Crew failed (code=${code}, signal=${signal}): ${errors}\n${output}`));
+      reject(new Error(`Crew failed (code=${code}, signal=${signal}): ${redactCredentials(errors)}\n${redactCredentials(output)}`));
     });
   });
 }

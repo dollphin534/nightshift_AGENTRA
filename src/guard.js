@@ -2,13 +2,16 @@ import { execFile } from 'node:child_process';
 import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { isolatedEnv, assertNoCredentials, redactCredentials } from './credentials.js';
 
 const exec = promisify(execFile);
 async function git(cwd, ...args) {
+  assertNoCredentials([cwd, ...args]);
   const { stdout } = await exec('git', ['-C', cwd, ...args], {
     encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
-    env: { ...process.env, GIT_PAGER: 'cat', GIT_EXTERNAL_DIFF: '' },
+    env: { ...isolatedEnv(), GIT_PAGER: 'cat', GIT_EXTERNAL_DIFF: '' },
   });
+  assertNoCredentials(stdout);
   return stdout;
 }
 function inside(root, child) {
@@ -102,6 +105,6 @@ export async function guardFix({ test, finding, fix, diagnosis, targetDir } = {}
     }
     return { ok: true, notes: 'Committed diff passed heuristic guard; human review is still required.', diff, commit: candidate };
   } catch (error) {
-    return { ok: false, notes: `Cannot verify committed branch diff: ${error.message}` };
+    return { ok: false, notes: `Cannot verify committed branch diff: ${redactCredentials(error.message)}` };
   }
 }
