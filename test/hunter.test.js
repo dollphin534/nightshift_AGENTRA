@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { hunt, parseResults } from '../src/hunter.js';
@@ -18,59 +18,40 @@ test('parses pass and fail events and ignores skipped tests and suites', () => {
   ]);
 });
 
-test('hunt leaves the event loop responsive while a test run is active', async () => {
+test('hunt delegates every run asynchronously and records outcomes', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'hunter-'));
-  const testContext = process.env.NODE_TEST_CONTEXT;
-  delete process.env.NODE_TEST_CONTEXT;
   try {
-    await writeFile(path.join(dir, 'slow.test.cjs'), `
-      const test = require('node:test');
-      const { existsSync } = require('node:fs');
-      test('slow', async () => {
-        const deadline = Date.now() + 2000;
-        while (!existsSync('heartbeat') && Date.now() < deadline)
-          await new Promise(r => setTimeout(r, 20));
-        if (!existsSync('heartbeat')) throw new Error('heartbeat did not run');
-      });
-    `);
     const logFile = path.join(dir, 'run.log');
-    const timer = setTimeout(() => { void writeFile(path.join(dir, 'heartbeat'), 'alive'); }, 50);
-    const result = await hunt({ targetDir: dir, runs: 1, logFile });
-    clearTimeout(timer);
-    assert.equal(result.stable[0].test, 'slow');
-    assert.match(await readFile(logFile, 'utf8'), /^\d{4}-.* run=1 exit=0\n$/);
+    const calls = [];
+    let heartbeat = false;
+    const runner = async (options) => {
+      calls.push(options);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(heartbeat, true);
+      return { status: options.runIndex === 1 ? 0 : 1, signal: null, stderr: '',
+        stdout: JSON.stringify({ type: options.runIndex === 1 ? 'test:pass' : 'test:fail',
+          data: { name: 'slow', file: path.join(dir, 'slow.test.cjs'), line: 1 } }) };
+    };
+    setTimeout(() => { heartbeat = true; }, 1);
+    const result = await hunt({ targetDir: dir, runs: 2, logFile }, runner);
+    assert.deepEqual(calls, [{ target: dir, runIndex: 1 }, { target: dir, runIndex: 2 }]);
+    assert.equal(result.flaky[0].test, 'slow');
+    assert.equal(result.flaky[0].passes, 1);
+    assert.equal(result.flaky[0].fails, 1);
+    assert.match(await readFile(logFile, 'utf8'), /^\d{4}-.* run=1 exit=0\n\d{4}-.* run=2 exit=1\n$/);
   } finally {
-    if (testContext !== undefined) process.env.NODE_TEST_CONTEXT = testContext;
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('hunt removes tokens from test runners while preserving unrelated environment', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'hunter-env-'));
-  const keys = ['GITHUB_TOKEN', 'SONAR_TOKEN', 'HUNTER_ENV_MARKER', 'NODE_TEST_CONTEXT'];
-  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
-  t.after(async () => {
-    for (const key of keys) {
-      if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
-    }
-    await rm(dir, { recursive: true, force: true });
-  });
-  process.env.GITHUB_TOKEN = 'fake-github-token';
-  process.env.SONAR_TOKEN = 'fake-sonar-token';
-  process.env.HUNTER_ENV_MARKER = 'preserved';
-  delete process.env.NODE_TEST_CONTEXT;
-  await writeFile(path.join(dir, 'env.test.cjs'), `
-    const test = require('node:test');
-    const fs = require('node:fs');
-    test('environment', () => fs.writeFileSync('env.json', JSON.stringify({
-      github: Object.hasOwn(process.env, 'GITHUB_TOKEN'),
-      sonar: Object.hasOwn(process.env, 'SONAR_TOKEN'),
-      marker: process.env.HUNTER_ENV_MARKER
-    })));
-  `);
-  await hunt({ targetDir: dir, runs: 1, logFile: path.join(dir, 'run.log') });
-  assert.deepEqual(JSON.parse(await readFile(path.join(dir, 'env.json'), 'utf8')),
-    { github: false, sonar: false, marker: 'preserved' });
+test('hunt fails closed on runner errors, signals, and missing failure results', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'hunter-errors-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const options = { targetDir: dir, runs: 1, logFile: path.join(dir, 'run.log') };
+  await assert.rejects(hunt(options, async () => { throw new Error('container unavailable'); }), /container unavailable/);
+  await assert.rejects(hunt(options, async () => ({ status: null, signal: 'SIGKILL', stdout: '', stderr: '' })), /SIGKILL/);
+  await assert.rejects(hunt(options, async () => ({ status: 1, signal: null, stdout: '', stderr: '' })), /no test results/);
+  await assert.rejects(hunt(options, async () => ({ status: 125, signal: null, stdout: '', stderr: 'container error' })), /container error/);
 });
 
 test('retains captured failure details for diagnosis', () => {

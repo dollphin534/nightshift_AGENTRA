@@ -1,12 +1,11 @@
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { devNull, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseResults } from './hunter.js';
 import { isolatedEnv, assertNoCredentials, redactCredentials } from './credentials.js';
 
-const reporter = fileURLToPath(new URL('./hunter-reporter.js', import.meta.url));
+import { runContainerTests } from './container.js';
 
 function command(program, args, cwd, env = process.env) {
   assertNoCredentials([program, args, cwd]);
@@ -19,7 +18,7 @@ function command(program, args, cwd, env = process.env) {
 }
 
 // A finding's file is resolved relative to TARGET_DIR and mapped into the worktree.
-export async function proveFix({ test, branch, runs = 20 } = {}) {
+export async function proveFix({ test, branch, runs = 20 } = {}, runner = runContainerTests) {
   const name = typeof test === 'string' ? test : test?.test;
   const file = typeof test === 'object' && test !== null ? test.file : null;
   if (typeof name !== 'string' || !name.trim()) throw new Error('test must not be empty');
@@ -28,7 +27,7 @@ export async function proveFix({ test, branch, runs = 20 } = {}) {
   runs = Number(runs);
   if (!Number.isSafeInteger(runs) || runs < 1) throw new Error('runs must be a positive integer');
   const target = path.resolve(process.env.TARGET_DIR || './target');
-  assertNoCredentials([name, file, branch, target, reporter]);
+  assertNoCredentials([name, file, branch, target]);
   const relativeFile = file == null ? null : path.relative(target, path.resolve(target, file));
   if (relativeFile !== null && (!relativeFile || relativeFile === '..' || relativeFile.startsWith(`..${path.sep}`) || path.isAbsolute(relativeFile))) {
     throw new Error('test file must be inside TARGET_DIR');
@@ -49,16 +48,11 @@ export async function proveFix({ test, branch, runs = 20 } = {}) {
     if (add.status !== 0) throw new Error(`Could not create proof worktree: ${add.stderr || add.signal || add.status}`);
     added = true;
     const cwd = path.join(worktree, targetRelative);
-    const pattern = `^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`;
     let failures = 0;
-    const env = { ...process.env };
-    delete env.NODE_TEST_CONTEXT;
     for (let run = 0; run < runs; run++) {
-      const result = await command(process.execPath, ['--test', `--test-name-pattern=${pattern}`,
-        '--test-reporter=tap', `--test-reporter=${reporter}`,
-        `--test-reporter-destination=${devNull}`, '--test-reporter-destination=stdout',
-        ...(relativeFile === null ? [] : [path.join(cwd, relativeFile)])], cwd, env);
-      if (result.signal || (result.status !== 0 && result.status !== 1)) throw new Error(`Test runner failed: ${result.stderr || result.signal || result.status}`);
+      const result = await runner({ target: cwd, testName: name,
+        testFile: relativeFile === null ? undefined : path.join(cwd, relativeFile), runIndex: run + 1 });
+      if (result.signal || (result.status !== 0 && result.status !== 1)) throw new Error(`Test runner failed: ${redactCredentials(result.stderr || result.signal || result.status)}`);
       assertNoCredentials(result.stdout);
       const outcomes = parseResults(result.stdout).filter((outcome) => outcome.test === name);
       if (!outcomes.length) throw new Error(`No result for test: ${name}`);

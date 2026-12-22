@@ -30,27 +30,42 @@ test.skip('skipped', () => {});
   git(repo, 'commit', '-qm', 'fixture');
   git(repo, 'branch', 'candidate');
   const previousTarget = process.env.TARGET_DIR;
-  const previousMarker = process.env.PROOF_MARKER;
   process.env.TARGET_DIR = target;
-  process.env.PROOF_MARKER = path.join(root, 'marker');
   t.after(async () => {
     if (previousTarget === undefined) delete process.env.TARGET_DIR; else process.env.TARGET_DIR = previousTarget;
-    if (previousMarker === undefined) delete process.env.PROOF_MARKER; else process.env.PROOF_MARKER = previousMarker;
     await rm(root, { recursive: true, force: true });
   });
   const file = path.join(target, 'test', 'example.test.cjs');
   await writeFile(file, 'dirty caller content');
-  assert.deepEqual(await proveFix({ test: { test: 'chosen [1]', file }, branch: 'candidate', runs: 2 }), { runs: 2, failures: 0 });
-  assert.equal(await readFile(path.join(root, 'marker'), 'utf8'), 'xx');
-  assert.deepEqual(await proveFix({ test: { test: 'chosen [1]', file }, branch: 'candidate' }), { runs: 20, failures: 0 });
+  const calls = [];
+  const runner = async (options) => {
+    calls.push(options);
+    assert.notEqual(options.target, target);
+    assert.equal(await readFile(options.testFile, 'utf8').then((s) => s.includes("test('chosen [1]'")), true);
+    const failed = options.testName === 'broken';
+    return { status: failed ? 1 : 0, signal: null, stderr: '', stdout: options.testName === 'skipped' ? '' :
+      JSON.stringify({ type: failed ? 'test:fail' : 'test:pass', data: { name: options.testName } }) };
+  };
+  assert.deepEqual(await proveFix({ test: { test: 'chosen [1]', file }, branch: 'candidate', runs: 2 }, runner), { runs: 2, failures: 0 });
+  assert.deepEqual(calls.map((call) => call.runIndex), [1, 2]);
+  for (const call of calls) {
+    assert.equal(call.testName, 'chosen [1]');
+    assert.equal(call.testFile, path.join(call.target, 'test', 'example.test.cjs'));
+  }
+  assert.deepEqual(await proveFix({ test: { test: 'chosen [1]', file }, branch: 'candidate' }, runner), { runs: 20, failures: 0 });
   assert.equal(await readFile(file, 'utf8'), 'dirty caller content');
-  assert.deepEqual(await proveFix({ test: { test: 'broken', file }, branch: 'candidate', runs: 2 }), { runs: 2, failures: 2 });
-  await assert.rejects(proveFix({ test: { test: 'skipped', file }, branch: 'candidate', runs: 1 }), /No result/);
-  await assert.rejects(proveFix({ test: 'broken', branch: 'missing', runs: 1 }), /Could not create/);
+  assert.deepEqual(await proveFix({ test: { test: 'broken', file }, branch: 'candidate', runs: 2 }, runner), { runs: 2, failures: 2 });
+  await assert.rejects(proveFix({ test: { test: 'skipped', file }, branch: 'candidate', runs: 1 }, runner), /No result/);
+  await assert.rejects(proveFix({ test: 'broken', branch: 'missing', runs: 1 }, runner), /Could not create/);
+  await assert.rejects(proveFix({ test: 'broken', branch: 'candidate', runs: 1 }, async () => { throw new Error('container unavailable'); }), /container unavailable/);
+  await assert.rejects(proveFix({ test: 'broken', branch: 'candidate', runs: 1 }, async () => ({ status: null, signal: 'SIGKILL', stdout: '', stderr: '' })), /SIGKILL/);
+  await assert.rejects(proveFix({ test: 'broken', branch: 'candidate', runs: 1 }, async () => ({ status: 1, signal: null, stderr: '',
+    stdout: JSON.stringify({ type: 'test:pass', data: { name: 'broken' } }) })), /failed outside selected test/);
+  await assert.rejects(proveFix({ test: { test: 'chosen', file: path.join(root, 'outside.test.js') }, branch: 'candidate', runs: 1 }, runner), /inside TARGET_DIR/);
   assert.equal(git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((s) => s.startsWith('worktree ')).length, 1);
 });
 
-test('proof removes tokens from Git and test runners while preserving unrelated environment', async (t) => {
+test('proof removes tokens from Git while preserving unrelated environment', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'proof-env-'));
   const repo = path.join(root, 'repo');
   const bin = path.join(root, 'bin');
@@ -76,9 +91,13 @@ test('proof removes tokens from Git and test runners while preserving unrelated 
     if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
   } });
   Object.assign(process.env, values);
-  assert.deepEqual(await proveFix({ test: 'environment', branch: 'candidate', runs: 1 }), { runs: 1, failures: 0 });
-  assert.deepEqual(JSON.parse(await readFile(values.ENV_RUNNER_RECORD, 'utf8')),
-    { github: false, sonar: false, marker: 'preserved' });
+  assert.deepEqual(await proveFix({ test: 'environment', branch: 'candidate', runs: 1 }, async ({ target, testName, testFile, runIndex }) => {
+    assert.notEqual(target, repo);
+    assert.equal(testName, 'environment');
+    assert.equal(testFile, undefined);
+    assert.equal(runIndex, 1);
+    return { status: 0, signal: null, stderr: '', stdout: JSON.stringify({ type: 'test:pass', data: { name: testName } }) };
+  }), { runs: 1, failures: 0 });
   const lines = (await readFile(values.ENV_GIT_RECORD, 'utf8')).trimEnd().split('\n');
   assert.equal(lines.length, 3, 'rev-parse, worktree add and worktree remove must be observed');
   for (const line of lines) assert.match(line, /^  preserved (?:rev-parse|worktree)$/);
@@ -107,11 +126,13 @@ test('proof preserves both a test failure and a cleanup failure', async (t) => {
     }
     await rm(root, { recursive: true, force: true });
   });
-  await assert.rejects(proveFix({ test: 'missing', branch: 'candidate', runs: 1 }), (error) => {
+  const runner = async ({ testName }) => ({ status: 0, signal: null, stderr: '', stdout: testName === 'existing' ?
+    JSON.stringify({ type: 'test:pass', data: { name: testName } }) : '' });
+  await assert.rejects(proveFix({ test: 'missing', branch: 'candidate', runs: 1 }, runner), (error) => {
     assert.ok(error instanceof AggregateError);
     assert.match(error.errors[0].message, /No result for test/);
     assert.match(error.errors[1].message, /cleanup-failed/);
     return true;
   });
-  await assert.rejects(proveFix({ test: 'existing', branch: 'candidate', runs: 1 }), /cleanup-failed/);
+  await assert.rejects(proveFix({ test: 'existing', branch: 'candidate', runs: 1 }, runner), /cleanup-failed/);
 });

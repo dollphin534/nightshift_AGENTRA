@@ -1,11 +1,8 @@
-import { execFile } from 'node:child_process';
 import { appendFile, mkdir } from 'node:fs/promises';
-import { devNull } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isolatedEnv, assertNoCredentials, redactCredentials } from './credentials.js';
-
-const reporter = fileURLToPath(new URL('./hunter-reporter.js', import.meta.url));
+import { pathToFileURL } from 'node:url';
+import { assertNoCredentials, redactCredentials } from './credentials.js';
+import { runContainerTests } from './container.js';
 
 // Parse the JSON lines emitted by the test runner reporter. Skips, TODOs, and
 // suites are not test outcomes; each source location identifies a separate test.
@@ -22,27 +19,17 @@ export function parseResults(output) {
 }
 
 export async function hunt({ targetDir = process.env.TARGET_DIR || './target',
-  runs = process.env.RUNS || 20, logFile = process.env.LOG_FILE || 'runs/nightshift.log' } = {}) {
+  runs = process.env.RUNS || 20, logFile = process.env.LOG_FILE || 'runs/nightshift.log' } = {},
+  runner = runContainerTests) {
   runs = Number(runs);
   if (!Number.isSafeInteger(runs) || runs < 1) throw new Error('RUNS must be a positive integer');
   const target = path.resolve(targetDir);
-  assertNoCredentials([target, logFile, process.execPath, reporter]);
+  assertNoCredentials([target, logFile]);
   await mkdir(path.dirname(path.resolve(logFile)), { recursive: true });
   const records = new Map();
   for (let run = 1; run <= runs; run++) {
-    // TAP is produced as requested; the parallel structured reporter preserves
-    // source locations, which TAP omits for successful tests.
-    const result = await new Promise((resolve) => {
-      execFile(process.execPath, ['--test', '--test-reporter=tap',
-        `--test-reporter=${reporter}`, `--test-reporter-destination=${devNull}`,
-        '--test-reporter-destination=stdout'], { cwd: target, env: isolatedEnv(), encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 },
-      (error, stdout, stderr) => resolve({
-        stdout, stderr, status: error ? (typeof error.code === 'number' ? error.code : null) : 0,
-        signal: error?.signal, error: error && typeof error.code !== 'number' && !error.signal ? error : null,
-      }));
-    });
+    const result = await runner({ target, runIndex: run });
     await appendFile(logFile, `${new Date().toISOString()} run=${run} exit=${result.status ?? 'error'}\n`);
-    if (result.error) throw new Error(redactCredentials(result.error.message));
     if (result.signal || (result.status !== 0 && result.status !== 1)) {
       throw new Error(`Test runner failed: ${redactCredentials(result.stderr || result.signal || result.status)}`);
     }
