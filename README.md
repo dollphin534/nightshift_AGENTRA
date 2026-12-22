@@ -1,6 +1,6 @@
 # nightshift_AGENTRA
 
-Flaky Night Shift is a planned crew of AI agents that reruns a test suite to find tests that both pass and fail on the same code, fixes each flaky test on its own Git branch using Tirion, and writes a morning report. It never merges anything. This initial project is a scaffold and does not yet implement that workflow.
+Flaky Night Shift reruns a test suite to find tests that both pass and fail on the same code, attempts fixes on separate Git branches using Tirion, and writes a morning report. It never merges candidate pull requests. Automated proof is restricted to the documented target and fails closed outside that scope.
 
 Built from scratch with Tirion.
 
@@ -88,8 +88,9 @@ and a SonarCloud token with Browse access to the project. The `origin` push URL
 must be the matching `github.com` repository, and the branch must match the
 fixer's `nightshift/fix-...` naming scheme. An existing remote branch must
 already point to the verified commit; the gatekeeper will not advance it. The remote is read from the Git
-repository containing `TARGET_DIR`. HTTPS push uses the GitHub token,
-while SSH push needs a separately configured SSH identity. Configure SonarCloud
+repository containing `TARGET_DIR`. HTTPS Git operations require a configured noninteractive Git credential helper;
+the GitHub token is used for the GitHub API, not as a fallback Git credential.
+SSH push needs a separately configured SSH identity. Configure SonarCloud
 PR analysis or your existing CI to analyze PRs; this code only waits for its
 result. The gate requires the SonarCloud PR entry's analyzed commit to match the
 verified candidate and checks the GitHub PR head again before accepting `OK`.
@@ -102,9 +103,9 @@ A closed existing PR is not recreated automatically. Each report includes the
 PR URL, verdict and reason. The gate uses login-independent tokens; never
 commit them or put them in URLs, prompts or candidate worktrees. Tirion and
 Omega keep their existing login/OAuth configuration; they and other unrelated
-child processes do not receive the gate tokens. HTTPS Git authentication uses
-a one-use local socket and askpass helper, not a token in command arguments or
-Git's environment. SSH push continues to use the configured SSH identity.
+child processes do not receive the gate tokens. HTTPS Git authentication uses the configured Git credential helper and fails
+closed without one; the gatekeeper does not pass its API token to Git or provide
+a token-bearing askpass socket. SSH push continues to use the configured SSH identity.
 
 ### Secure runtime configuration
 
@@ -122,12 +123,41 @@ before starting if necessary. Run the crew directly with:
 node --env-file="$HOME/.config/nightshift/gate.env" src/workflow.js
 ```
 
+For a one-cycle real-agent dry run, after completing the security and quality
+gate prerequisites, use the following. It can consume model credits and create
+candidate branches or pull requests; it does not merge them:
+
+```sh
+TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)" \
+OMEGA_MODEL=gpt-6-luna SONAR_GATE_REQUIRED=true \
+RUN_ID=final-dry-run MAX_HOURS=0.1 MAX_CYCLES=1 CYCLE_PAUSE_SECONDS=0 \
+node --env-file="$HOME/.config/nightshift/gate.env" src/workflow.js
+```
+
+After the dry run and all required checks pass, the corresponding six-hour run
+uses a fresh ID. A cycle already in progress may finish after the deadline:
+
+```sh
+TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)" \
+OMEGA_MODEL=gpt-6-luna SONAR_GATE_REQUIRED=true \
+RUN_ID=overnight-six-hours MAX_HOURS=6 MAX_CYCLES=1000 \
+node --env-file="$HOME/.config/nightshift/gate.env" src/workflow.js
+```
+
+Both write `runs/nightshift.log`, `runs/report.md`, and
+`runs/workflow-runs.json` by default. To resume, rerun the corresponding command
+with the same `RUN_ID` and retained Omega store key; never run the same ID
+concurrently. These commands are not evidence that six unattended hours ran.
+
 Alternatively provide the two token environment variables securely to the
 parent process through your deployment's secret manager. Do not export them
 globally or write them into a candidate.
 
-**Security boundary:** Environment filtering alone does not prevent a same-user
-process from reading this file. Hunter and proof execute candidate tests in
+**Security boundary:** Environment filtering and the configured Git credential
+helper do not prevent a hostile process running as the same host user from
+reading this file or using credentials accessible to that user. Do not run the
+crew under that threat model without an independently enforced identity boundary.
+Hunter and proof execute candidate tests in
 Docker with networking disabled, as a non-root user, with capabilities dropped,
 resource limits, a read-only root filesystem and a writable temporary workspace.
 They receive a filtered snapshot rather than the host repository or home. The

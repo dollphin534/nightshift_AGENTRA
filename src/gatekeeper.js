@@ -1,70 +1,24 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdtemp, writeFile, chmod, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import net from 'node:net';
-import { fileURLToPath } from 'node:url';
 import { isolatedEnv, assertNoCredentials } from './credentials.js';
 
 const exec = promisify(execFile);
 const defaultGit = async (args, { cwd, signal, token, https }) => {
   assertNoCredentials([args, cwd], [token]);
   const env = { ...isolatedEnv(process.env, [token]), GIT_TERMINAL_PROMPT: '0' };
-  // Git hooks run as the host user and inherit the askpass socket. Disable
-  // them for every gate operation without overriding configured helpers.
+  if (https && (args[0] === 'push' || args[0] === 'ls-remote')) env.GIT_ASKPASS = '/usr/bin/false';
+  // Disable hooks while retaining configured credential helpers. Git must fail
+  // rather than receive the API token if those helpers cannot authenticate.
   const configCount = env.GIT_CONFIG_COUNT === undefined ? 0 : Number(env.GIT_CONFIG_COUNT);
   if (!Number.isSafeInteger(configCount) || configCount < 0 || configCount > 1024) throw new Error('Invalid Git configuration environment');
   env.GIT_CONFIG_COUNT = String(configCount + 1);
   env[`GIT_CONFIG_KEY_${configCount}`] = 'core.hooksPath';
   env[`GIT_CONFIG_VALUE_${configCount}`] = '/dev/null';
-  const run = async () => (await exec('git', args, { cwd, signal, env, maxBuffer: 1024 * 1024 })).stdout.trim();
-  if (!https || (args[0] !== 'push' && args[0] !== 'ls-remote')) return run();
-
-  // Git tries its configured credential helpers first. If they provide no
-  // credentials, askpass supplies the token once over a private local socket.
-  // Git and its hooks inherit neither the token nor an authorization header.
-  // Unix socket paths are short (notably on macOS). A long TMPDIR can cause
-  // listen to truncate the path, leaving chmod and askpass targeting no socket.
-  const systemTmp = path.resolve(tmpdir());
-  const tempRoot = Buffer.byteLength(path.join(systemTmp, 'gate-auth-XXXXXXXX', 's')) < 100 ? systemTmp : '/tmp';
-  const dir = await mkdtemp(path.join(tempRoot, 'gate-auth-'));
-  const socketPath = path.join(dir, 's');
-  const wrapper = path.join(dir, 'askpass');
-  const connections = new Set();
-  let served = false;
-  const server = net.createServer((socket) => {
-    connections.add(socket);
-    socket.on('close', () => connections.delete(socket));
-    socket.on('error', () => {});
-    if (served) { socket.destroy(); return; }
-    served = true;
-    socket.end(`${token}\n`);
-    server.close();
-  });
-  try {
-    await writeFile(wrapper, '#!/bin/sh\nexec "$NIGHTSHIFT_GATE_NODE" "$NIGHTSHIFT_GATE_HELPER" "$@"\n', { mode: 0o700 });
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(socketPath, resolve);
-    });
-    await chmod(socketPath, 0o600);
-    Object.assign(env, {
-      GIT_ASKPASS: wrapper,
-      NIGHTSHIFT_GATE_SOCKET: socketPath,
-      NIGHTSHIFT_GATE_NODE: process.execPath,
-      NIGHTSHIFT_GATE_HELPER: fileURLToPath(new URL('./git-askpass.cjs', import.meta.url)),
-    });
-    for (const key of Object.keys(env)) {
-      if (key.startsWith('GIT_TRACE') || key === 'GIT_CURL_VERBOSE' || key === 'NODE_DEBUG') delete env[key];
-    }
-    return await run();
-  } finally {
-    for (const socket of connections) socket.destroy();
-    if (server.listening) await new Promise((resolve) => server.close(resolve));
-    await rm(dir, { recursive: true, force: true });
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_TRACE') || key === 'GIT_CURL_VERBOSE' || key === 'NODE_DEBUG' || key.startsWith('NIGHTSHIFT_GATE_')) delete env[key];
   }
+  return (await exec('git', args, { cwd, signal, env, maxBuffer: 1024 * 1024 })).stdout.trim();
 };
 const defaultSleep = (ms, { signal }) => delay(ms, undefined, { signal });
 
