@@ -1,3 +1,4 @@
+import { realpath as proofRealpath } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -50,7 +51,15 @@ export async function proveFix({ test, branch, runs = 20 } = {}, runner = runCon
   // checkout. Refuse them instead of trusting candidate-controlled attributes.
   const filters = await command('git', ['config', '--local', '--includes', '--name-only', '--get-regexp', '^filter\\.'], target);
   if (filters.status !== 1 || filters.stdout.trim()) throw new Error('Proof requires a repository without local Git filters');
-  const targetRelative = path.relative(rootResult.stdout.trim(), target);
+  const targetRelative = path.relative(
+    await proofRealpath(rootResult.stdout.trim()),
+    await proofRealpath(target)
+  );
+  if (targetRelative === '..' ||
+      targetRelative.startsWith('..' + path.sep) ||
+      path.isAbsolute(targetRelative)) {
+    throw new Error('Oracle target is outside repository');
+  }
   let checkedCandidate;
   if (runner === runContainerTests) {
     const base = await command('git', ['rev-parse', '--verify', 'HEAD^{commit}'], target);
