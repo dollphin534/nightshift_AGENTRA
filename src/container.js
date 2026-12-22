@@ -1,6 +1,6 @@
-import { execFile } from 'node:child_process';
-import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 // Operators must provision this exact image locally; the runner never pulls it.
 const IMAGE = 'node:22.18.0-bookworm-slim@sha256:752ea8a2f758c34002a0461bd9f1cee4f9a3c36d48494586f60ffce1fc708e0e';
 const REPORTER = fileURLToPath(new URL('./hunter-reporter.js', import.meta.url));
+const SNAPSHOT_HELPER = fileURLToPath(new URL('./snapshot.py', import.meta.url));
 const LIMIT = 16 * 1024 * 1024;
 const TIMEOUT = 60_000;
 
@@ -41,40 +42,57 @@ try {
 }
 `;
 
-function excluded(name) {
-  return /^(?:\.git(?:config|modules|-credentials)?|\.env(?:\..*)?|\.npmrc|\.yarnrc(?:\.yml)?|\.pypirc|\.netrc|\.ssh|\.aws|\.azure|\.docker|\.kube|\.gnupg|credentials?(?:\..*)?|secrets?(?:\..*)?|id_rsa(?:\..*)?|id_ed25519(?:\..*)?)$/i.test(name) ||
-    /\.(?:pem|key|p12|pfx|keystore)$/i.test(name);
-}
-
 function sensitiveValues() {
   return Object.entries(process.env).filter(([key, value]) =>
     /(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|PRIVATE_KEY|AUTH)/i.test(key) && typeof value === 'string' && value.length > 0)
     .map(([, value]) => Buffer.from(value));
 }
 
-async function snapshot(source, destination, secrets) {
-  for (const name of await readdir(source)) {
-    if (excluded(name)) continue;
-    const from = path.join(source, name);
-    const to = path.join(destination, name);
-    const info = await lstat(from);
-    if (info.isSymbolicLink()) throw new Error(`Symlink in candidate snapshot: ${from}`);
-    if (info.isDirectory()) {
-      await mkdir(to, { mode: 0o755 });
-      await chmod(to, 0o755);
-      await snapshot(from, to, secrets);
-    } else if (info.isFile()) {
-      const file = await open(from, constants.O_RDONLY | constants.O_NOFOLLOW);
-      try {
-        const current = await file.stat();
-        if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino) throw new Error('Candidate changed during snapshot');
-        const data = await file.readFile();
+async function snapshot(source, destination, secrets, identity) {
+  // Python's dir_fd operations use openat/fstatat, which Node does not expose.
+  // The helper receives no host environment or credential values; file bytes
+  // travel only over its private pipe and are checked before being written.
+  const child = spawn('/usr/bin/python3', ['-I', SNAPSHOT_HELPER, source, String(identity.dev), String(identity.ino)], {
+    env: { PATH: '/usr/bin:/bin' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let diagnostic = '';
+  child.stderr.on('data', (chunk) => { if (diagnostic.length < 256) diagnostic += String(chunk).slice(0, 256); });
+  const completed = new Promise((resolve) => {
+    child.once('error', () => resolve({ code: null }));
+    child.once('close', (code) => resolve({ code }));
+  });
+  try {
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    for await (const line of lines) {
+      const record = JSON.parse(line);
+      const parts = record.directory || record.file;
+      if (!Array.isArray(parts) || !parts.length || parts.some((part) =>
+        typeof part !== 'string' || !part || part === '.' || part === '..' || part.includes('/') || part.includes('\0'))) {
+        throw new Error('Invalid candidate snapshot entry');
+      }
+      const to = path.join(destination, ...parts);
+      if (record.directory) {
+        await mkdir(to, { mode: 0o755 });
+        await chmod(to, 0o755);
+      } else {
+        if (typeof record.data !== 'string' || typeof record.executable !== 'boolean') throw new Error('Invalid candidate snapshot entry');
+        const data = Buffer.from(record.data, 'base64');
         if (secrets.some((secret) => data.includes(secret))) throw new Error('Candidate contains an environment credential');
-        const mode = info.mode & 0o111 ? 0o555 : 0o444;
+        const mode = record.executable ? 0o555 : 0o444;
         await writeFile(to, data, { mode, flag: 'wx' });
         await chmod(to, mode);
-      } finally { await file.close(); }
-    } else throw new Error(`Unsafe file type in candidate snapshot: ${from}`);
+      }
+    }
+    const result = await completed;
+    if (result.code !== 0) {
+      if (diagnostic.trim() === 'symlink') throw new Error('Symlink in candidate snapshot');
+      throw new Error('Candidate snapshot unavailable or changed');
+    }
+  } catch (error) {
+    child.kill();
+    await completed;
+    if (error instanceof SyntaxError) throw new Error('Candidate snapshot unavailable or changed');
+    throw error;
   }
 }
 
@@ -114,7 +132,8 @@ export async function runContainerTests({ target, testName, testFile, runIndex }
   if (testName !== undefined && typeof testName !== 'string') throw new Error('testName must be a string');
   if (testFile !== undefined && (typeof testFile !== 'string' || !testFile)) throw new Error('testFile must be a nonempty path');
   const root = await realpath(target);
-  if (!(await lstat(root)).isDirectory()) throw new Error('Target must be a directory');
+  const identity = await lstat(root, { bigint: true });
+  if (!identity.isDirectory()) throw new Error('Target must be a directory');
   let relative;
   if (testFile !== undefined) {
     relative = path.relative(root, path.resolve(root, testFile));
@@ -135,7 +154,7 @@ export async function runContainerTests({ target, testName, testFile, runIndex }
     await mkdir(runner, { mode: 0o755 });
     await chmod(candidate, 0o755);
     await chmod(runner, 0o755);
-    await snapshot(root, candidate, sensitiveValues());
+    await snapshot(root, candidate, sensitiveValues(), identity);
     await writeFile(path.join(runner, 'reporter.mjs'), await readFile(REPORTER), { mode: 0o444 });
     await writeFile(path.join(runner, 'bootstrap.cjs'), BOOTSTRAP, { mode: 0o444 });
     await chmod(path.join(runner, 'reporter.mjs'), 0o444);

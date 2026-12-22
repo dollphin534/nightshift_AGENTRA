@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { proveFix } from '../src/proof.js';
@@ -99,8 +99,38 @@ test('proof removes tokens from Git while preserving unrelated environment', asy
     return { status: 0, signal: null, stderr: '', stdout: JSON.stringify({ type: 'test:pass', data: { name: testName } }) };
   }), { runs: 1, failures: 0 });
   const lines = (await readFile(values.ENV_GIT_RECORD, 'utf8')).trimEnd().split('\n');
-  assert.equal(lines.length, 3, 'rev-parse, worktree add and worktree remove must be observed');
-  for (const line of lines) assert.match(line, /^  preserved (?:rev-parse|worktree)$/);
+  assert.equal(lines.length, 4, 'rev-parse, filter check, worktree add and worktree remove must be observed');
+  for (const line of lines) assert.match(line, /^  preserved (?:rev-parse|config|worktree)$/);
+});
+
+test('proof blocks host checkout hooks and refuses configured local filters', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'proof-hooks-'));
+  const repo = path.join(root, 'repo');
+  await mkdir(repo);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  git(repo, 'init', '-q');
+  await writeFile(path.join(repo, 'fixture.test.cjs'), "require('node:test')('safe', () => {});\n");
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'fixture'); git(repo, 'branch', 'candidate');
+  const hooks = path.join(root, 'hooks');
+  const marker = path.join(root, 'hook-ran');
+  await mkdir(hooks);
+  await writeFile(path.join(hooks, 'post-checkout'), `#!/bin/sh\ntouch '${marker}'\n`);
+  await chmod(path.join(hooks, 'post-checkout'), 0o755);
+  git(repo, 'config', 'core.hooksPath', hooks);
+  const oldTarget = process.env.TARGET_DIR;
+  process.env.TARGET_DIR = repo;
+  t.after(() => { if (oldTarget === undefined) delete process.env.TARGET_DIR; else process.env.TARGET_DIR = oldTarget; });
+  const runner = async () => ({ status: 0, signal: null, stderr: '',
+    stdout: JSON.stringify({ type: 'test:pass', data: { name: 'safe' } }) });
+  assert.deepEqual(await proveFix({ test: 'safe', branch: 'candidate', runs: 1 }, runner), { runs: 1, failures: 0 });
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+  git(repo, 'config', 'filter.example.smudge', 'cat');
+  await assert.rejects(proveFix({ test: 'safe', branch: 'candidate', runs: 1 }, runner), /without local Git filters/);
+  git(repo, 'config', '--unset', 'filter.example.smudge');
+  const included = path.join(root, 'included.gitconfig');
+  await writeFile(included, '[filter "included"]\n\tsmudge = cat\n');
+  git(repo, 'config', 'include.path', included);
+  await assert.rejects(proveFix({ test: 'safe', branch: 'candidate', runs: 1 }, runner), /without local Git filters/);
 });
 
 test('proof preserves both a test failure and a cleanup failure', async (t) => {

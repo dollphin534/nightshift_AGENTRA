@@ -105,6 +105,50 @@ test('does not overwrite a colliding ref and separates attempts and runs', async
   assert.notEqual(fourth.branch, third.branch);
 });
 
+test('fixer excludes OAuth and credential files from model context', async (t) => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.target, 'oauth.json'), '{"access_token":"synthetic-oauth-canary"}\n');
+  await writeFile(path.join(f.target, 'credentials.json'), '{"key":"synthetic-credential-canary"}\n');
+  git(f.repo, 'add', '.');
+  git(f.repo, 'commit', '-qm', 'fixture credentials');
+  const result = await runFixer(f.options);
+  assert.equal(result.ok, true, result.notes);
+  const call = await readFile(process.env.FAKE_LOG, 'utf8');
+  assert.doesNotMatch(call, /synthetic-oauth-canary|synthetic-credential-canary/);
+});
+
+test('fixer refuses other known environment secrets in model context', async (t) => {
+  const f = await fixture(t);
+  const previous = process.env.OMEGA_ACCESS_TOKEN;
+  process.env.OMEGA_ACCESS_TOKEN = 'synthetic-omega-secret-93261';
+  t.after(() => { if (previous === undefined) delete process.env.OMEGA_ACCESS_TOKEN; else process.env.OMEGA_ACCESS_TOKEN = previous; });
+  await writeFile(path.join(f.target, 'ordinary.js'), 'synthetic-omega-secret-93261\n');
+  git(f.repo, 'add', '.');
+  git(f.repo, 'commit', '-qm', 'synthetic fixture');
+  const result = await runFixer(f.options);
+  assert.equal(result.ok, false);
+  assert.match(result.notes, /Sensitive data/);
+  assert.doesNotMatch(JSON.stringify(result), /synthetic-omega-secret-93261/);
+  await assert.rejects(readFile(process.env.FAKE_LOG), { code: 'ENOENT' });
+});
+
+test('fixer blocks host checkout hooks and refuses configured local filters', async (t) => {
+  const f = await fixture(t);
+  const hooks = path.join(f.dir, 'hooks');
+  const marker = path.join(f.dir, 'hook-ran');
+  await mkdir(hooks);
+  await writeFile(path.join(hooks, 'post-checkout'), `#!/bin/sh\ntouch '${marker}'\n`);
+  await chmod(path.join(hooks, 'post-checkout'), 0o755);
+  git(f.repo, 'config', 'core.hooksPath', hooks);
+  const result = await runFixer(f.options);
+  assert.equal(result.ok, true, result.notes);
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+  git(f.repo, 'config', 'filter.example.smudge', 'cat');
+  const refused = await runFixer({ ...f.options, attempt: 2 });
+  assert.equal(refused.ok, false);
+  assert.match(refused.notes, /without local Git filters/);
+});
+
 test('out-of-target changes remain in the committed diff and are rejected by the guard', async (t) => {
   const f = await fixture(t);
   process.env.FAKE_OUTSIDE = '1';

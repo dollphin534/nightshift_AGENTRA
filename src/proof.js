@@ -9,8 +9,15 @@ import { runContainerTests } from './container.js';
 
 function command(program, args, cwd, env = process.env) {
   assertNoCredentials([program, args, cwd]);
+  const childEnv = isolatedEnv(env);
+  // A checkout must not run configured hooks, filesystem monitors or global
+  // filters against candidate-controlled content on the host.
+  for (const key of Object.keys(childEnv)) if (key.startsWith('GIT_CONFIG_')) delete childEnv[key];
+  Object.assign(childEnv, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
+    GIT_CONFIG_KEY_1: 'core.fsmonitor', GIT_CONFIG_VALUE_1: 'false' });
   return new Promise((resolve, reject) => {
-    execFile(program, args, { cwd, env: isolatedEnv(env), encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(program, args, { cwd, env: childEnv, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error && typeof error.code !== 'number' && !error.signal) return reject(new Error(redactCredentials(error.message)));
       resolve({ status: error ? error.code : 0, signal: error?.signal, stdout, stderr: redactCredentials(stderr) });
     });
@@ -34,6 +41,10 @@ export async function proveFix({ test, branch, runs = 20 } = {}, runner = runCon
   }
   const rootResult = await command('git', ['rev-parse', '--show-toplevel'], target);
   if (rootResult.status !== 0) throw new Error(`Cannot find target repository: ${rootResult.stderr}`);
+  // Local clean/smudge/process filters could execute host commands during a
+  // checkout. Refuse them instead of trusting candidate-controlled attributes.
+  const filters = await command('git', ['config', '--local', '--includes', '--name-only', '--get-regexp', '^filter\\.'], target);
+  if (filters.status !== 1 || filters.stdout.trim()) throw new Error('Proof requires a repository without local Git filters');
   const targetRelative = path.relative(rootResult.stdout.trim(), target);
   const directory = await mkdtemp(path.join(tmpdir(), 'nightshift-proof-'));
   const worktree = path.join(directory, 'worktree');

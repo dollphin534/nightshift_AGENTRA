@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -51,6 +53,10 @@ test('runs a filtered snapshot with fixed security settings and maps reporter fi
   await writeFile(path.join(target, '.git', 'config'), 'synthetic-secret-very-long');
   await mkdir(path.join(target, '.aws'));
   await writeFile(path.join(target, '.aws', 'credentials'), 'synthetic-secret-very-long');
+  await mkdir(path.join(target, '.omega'));
+  await writeFile(path.join(target, '.omega', 'oauth.json'), 'synthetic-omega-auth');
+  await mkdir(path.join(target, '.config'));
+  await writeFile(path.join(target, '.config', 'settings.json'), 'synthetic-settings');
   const result = await runContainerTests({ target, testName: 'works.*', testFile: 'a.test.js', runIndex: 3 });
   assert.equal(result.status, 1);
   assert.equal(result.signal, null);
@@ -109,12 +115,72 @@ test('rejects candidate symlinks, leaked environment credentials and escaping fi
   await symlink('/etc/passwd', path.join(target, 'link'));
   await assert.rejects(runContainerTests({ target }), /Symlink/);
   await rm(path.join(target, 'link'));
+  const outside = path.join(path.dirname(target), 'outside.txt');
+  await writeFile(outside, 'outside');
+  await link(outside, path.join(target, 'hardlink'));
+  await assert.rejects(runContainerTests({ target }), /snapshot unavailable/);
+  await rm(path.join(target, 'hardlink'));
   await writeFile(path.join(target, 'accidental.txt'), 'synthetic-secret-very-long');
   await assert.rejects(runContainerTests({ target }), /environment credential/);
   await rm(path.join(target, 'accidental.txt'));
   await assert.rejects(runContainerTests({ target, testFile: '../outside' }), /inside target/);
   await assert.rejects(runContainerTests({ target, runIndex: 0 }), /positive integer/);
   await assert.rejects(lstat(record), { code: 'ENOENT' });
+});
+
+test('descriptor-relative traversal cannot escape after a directory replacement', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'snapshot-race-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const outside = path.join(root, 'outside');
+  await mkdir(outside);
+  await writeFile(path.join(outside, 'secret.txt'), 'synthetic-outside-canary');
+  const helper = fileURLToPath(new URL('../src/snapshot.py', import.meta.url));
+  const script = `
+import base64, importlib.util, os, sys
+spec = importlib.util.spec_from_file_location('snapshot_helper', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+root, outside, timing = sys.argv[2:]
+original = os.open
+def intercept(name, flags, mode=0o777, *, dir_fd=None):
+    if timing == 'root' and name == os.path.basename(root) and dir_fd is not None:
+        os.rename(name, name + '-parked', src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.symlink(outside, name, dir_fd=dir_fd)
+        return original(name, flags, mode, dir_fd=dir_fd)
+    if name == 'victim' and dir_fd is not None:
+        if timing == 'before':
+            os.rename('victim', 'parked', src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.symlink(outside, 'victim', dir_fd=dir_fd)
+            return original(name, flags, mode, dir_fd=dir_fd)
+        fd = original(name, flags, mode, dir_fd=dir_fd)
+        os.rename('victim', 'parked', src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.symlink(outside, 'victim', dir_fd=dir_fd)
+        return fd
+    return original(name, flags, mode, dir_fd=dir_fd)
+os.open = intercept
+identity = os.stat(root)
+records = []
+try:
+    module.snapshot(root, identity.st_dev, identity.st_ino, records.append)
+except (OSError, module.UnsafeSnapshot):
+    print('REJECTED')
+else:
+    contents = [base64.b64decode(item['data']) for item in records if 'data' in item]
+    assert b'synthetic-outside-canary' not in contents
+    assert b'inside' in contents
+    print('ANCHORED')
+`;
+  for (const timing of ['root', 'before', 'after']) {
+    const target = path.join(root, `target-${timing}`);
+    await mkdir(target);
+    await mkdir(path.join(target, 'victim'));
+    await writeFile(path.join(target, 'victim', 'test.txt'), 'inside');
+    const result = spawnSync('/usr/bin/python3', ['-I', '-B', '-c', script, helper, target, outside, timing],
+      { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), timing === 'after' ? 'ANCHORED' : 'REJECTED');
+    assert.doesNotMatch(result.stdout + result.stderr, /synthetic-outside-canary/);
+  }
 });
 
 test('does not expose Docker cleanup stderr on failure', async (t) => {

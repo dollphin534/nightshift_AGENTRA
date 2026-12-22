@@ -33,9 +33,11 @@ TARGET_DIR=./target RUNS=10 npm run hunt
 `MAX_CYCLES` (default 1000), pausing `CYCLE_PAUSE_SECONDS` (default 120)
 between cycles. Hunts begin at 20 reruns and grow by one per cycle to 100.
 Each flaky test is attempted at most three times and kept only after guard,
-reviewer and isolated branch proof all pass. The fixer launches Tirion in a
-scratch worktree, commits its proposed changes on a separate branch, and saves
-the complete diff under `RUNS_DIR`. Set `TIRION_BIN` to select the executable.
+reviewer and isolated branch proof all pass. The fixer launches Tirion with
+all tools and subagents disabled, receives a patch, commits it on a separate
+branch, and saves the complete diff under `RUNS_DIR`. Tirion retains its host
+login, but candidate code is not executed by Tirion. Set `TIRION_BIN` to select
+the executable.
 `RUNS_DIR` must be outside `TARGET_DIR`. With `OMEGA_MODEL` unset, the reviewer
 is a stub and cannot approve a fix; the fixer still launches Tirion. For example:
 
@@ -122,18 +124,67 @@ node --env-file="$HOME/.config/nightshift/gate.env" src/workflow.js
 
 Alternatively provide the two token environment variables securely to the
 parent process through your deployment's secret manager. Do not export them
-globally or write them into a candidate. To test locally without creating a PR
-or using AI credits, run:
+globally or write them into a candidate.
+
+**Security boundary:** Environment filtering alone does not prevent a same-user
+process from reading this file. Hunter and proof execute candidate tests in
+Docker with networking disabled, as a non-root user, with capabilities dropped,
+resource limits, a read-only root filesystem and a writable temporary workspace.
+They receive a filtered snapshot rather than the host repository or home. The
+fixer uses tool-free Tirion to produce a patch; GitHub and SonarCloud operations
+remain outside the candidate container. Treat Docker Desktop and the pinned image
+as trusted infrastructure: Docker is a security boundary, not a guarantee
+against a container escape or unknown credentials already embedded in candidate
+source. The runner fails closed if Docker, the pinned image, or the system
+`/usr/bin/python3` runtime is unavailable. Its snapshot helper uses
+no-follow, directory-relative file operations and refuses symlinks and hard
+links. Local fixer and proof Git operations disable hooks and filesystem monitors and refuse
+repositories with configured local Git filters, so a checkout cannot run those
+host commands on candidate content.
+
+Provision the pinned official Node image before running the crew or the full
+test suite (Docker Desktop's executable may need to be added to `PATH`):
+
+```sh
+docker pull node:22.18.0-bookworm-slim@sha256:752ea8a2f758c34002a0461bd9f1cee4f9a3c36d48494586f60ffce1fc708e0e
+node scripts/check-container-isolation.js
+```
+
+The canary uses synthetic credentials and checks the actual Docker boundary. To
+test locally without creating a PR or using AI credits, run:
 
 ```sh
 OMEGA_MODEL= npm test
 OMEGA_MODEL= node scripts/pull-the-plug.js
 ```
 
-For an actual integration check, first configure and enable an existing
-SonarCloud PR analysis or CI job for this project. This repository currently
-contains no CI workflow to launch analysis. Choose a disposable candidate that
-has already passed guard, reviewer and proof, and use its verified commit SHA.
+### SonarCloud PR analysis
+
+The gate pushes a candidate branch before opening its PR. SonarCloud automatic
+analysis documents push events to an existing PR branch as triggers; therefore
+that sequence can leave a new PR without an analysis. The optional
+`.github/workflows/sonar-pr.yml` runs a scan for same-repository PRs on open,
+synchronize and reopen, checks out the exact head SHA and does not run candidate
+code. It is **not active on the default branch merely because it exists here**.
+
+Before enabling this workflow, the repository owner must:
+
+1. In SonarCloud, open **Administration → Analysis Method** and turn off
+   automatic analysis. SonarCloud states automatic and CI-based analysis cannot
+   run together.
+2. Configure the GitHub repository's `SONAR_TOKEN` Actions secret with an
+   existing SonarCloud token authorized to execute analysis for this project.
+   Do not put the token in the repository or a command.
+3. Review, commit and deploy the workflow to the repository's default branch
+   through the normal integration process. This project never merges candidate
+   fixes automatically.
+4. For an existing unanalysed PR, trigger its `reopened` event after the workflow
+   is available, or open a fresh test PR, then check its Actions run and the
+   SonarCloud PR entry. Confirm its analyzed commit matches the PR head.
+
+For an actual integration check, first configure and enable a SonarCloud PR
+analysis method for this project. Choose a disposable candidate that has
+already passed guard, reviewer and proof, and use its verified commit SHA.
 The following command **pushes that branch and may create a PR**; it never
 merges the PR. Set the two placeholders without putting credentials in them:
 

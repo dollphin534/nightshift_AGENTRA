@@ -13,20 +13,13 @@ await mkdir(target);
 await writeFile(path.join(target, 'alternating.test.cjs'), `
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const file = process.env.PLUG_COUNTER;
-let count = 0;
-try { count = Number(fs.readFileSync(file, 'utf8')); } catch (error) {
-  if (error.code !== 'ENOENT') throw error;
-}
-fs.writeFileSync(file, String(count + 1));
-test('alternating fixture', () => assert.equal(count % 2, 0));
+const run = Number(process.env.NIGHTSHIFT_RUN_INDEX);
+test('alternating fixture', () => assert.equal(run % 2, 0));
 `);
 const env = { ...isolatedEnv(), RUN_ID: `plug-${randomUUID()}`,
   RUNS_DIR: path.join(root, 'runs'), TARGET_DIR: target, OMEGA_MODEL: '',
   MAX_CYCLES: '1', CYCLE_PAUSE_SECONDS: '0',
-  LOG_FILE: path.join(root, 'runs', 'hunt.log'), OMEGA_HOME: path.join(root, 'omega'),
-  PLUG_COUNTER: path.join(root, 'counter') };
+  LOG_FILE: path.join(root, 'runs', 'hunt.log'), OMEGA_HOME: path.join(root, 'omega') };
 
 function run(first) {
   return new Promise((resolve, reject) => {

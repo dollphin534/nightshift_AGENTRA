@@ -181,7 +181,7 @@ test('default fixer and guard resume a real committed fix and proof', async (t) 
   await writeFile(testFile, original);
   git('add', '.'); git('commit', '-qm', 'base');
   const executable = path.join(dir, 'tirion');
-  await writeFile(executable, `#!/usr/bin/env node\nconst fs = require('node:fs');\nconst file = 'race.test.cjs';\nfs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('Math.random()', '1'));\nfs.appendFileSync(process.env.FIX_CALLS, 'x');\n`);
+  await writeFile(executable, `#!/usr/bin/env node\nconst fs = require('node:fs');\nfs.appendFileSync(process.env.FIX_CALLS, 'x');\nprocess.stdout.write('diff --git a/target/race.test.cjs b/target/race.test.cjs\\n--- a/target/race.test.cjs\\n+++ b/target/race.test.cjs\\n@@ -3,4 +3,4 @@\\n test(\\'race\\', () => {\\n-  const n = Math.random();\\n+  const n = 1;\\n   assert.equal(n, 1);\\n });\\n');\n`);
   await chmod(executable, 0o755);
   const previous = {};
   for (const [key, value] of Object.entries({ TARGET_DIR: target, TIRION_BIN: executable,
