@@ -62,7 +62,7 @@ jobs:
               mkdir -p test
               git show "$BASE_SHA:test/test_snapshot.py" > test/test_snapshot.py
             fi
-            python -m pip install coverage==7.6.12
+            python -m pip install --only-binary :all: coverage==7.6.12
             python -m coverage run --source=src -m unittest discover -s test -p 'test_snapshot.py'
             python -m coverage xml -o coverage/python.xml
             test -s coverage/python.xml

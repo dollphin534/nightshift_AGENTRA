@@ -60,6 +60,7 @@ test('coverage runs separately without secrets and both scanners import the same
   assert.match(coverage, /BASE_SHA:\s*\$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
   assert.match(coverage, /git show "\$BASE_SHA:test\/test_snapshot\.py" > test\/test_snapshot\.py/);
   assert.match(coverage, /git ls-files --error-unmatch 'src\/\*\.py'/);
+  assert.match(coverage, /pip install --only-binary :all: coverage==7\.6\.12/);
   assert.match(coverage, /coverage run --source=src -m unittest/);
   assert.match(coverage, /coverage xml -o coverage\/python\.xml/);
   assert.match(coverage, /overwrite:\s*true/);
