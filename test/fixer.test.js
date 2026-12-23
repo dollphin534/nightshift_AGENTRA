@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { originalExampleTest } from './target-fixture.js';
 import { runFixer } from '../src/fixer.js';
 import { guardFix } from '../src/guard.js';
 import { validateSetupOrderPreflight } from '../src/oracle.js';
@@ -89,7 +90,9 @@ test('setup-order prompt produces a guard- and oracle-compatible minimal patch',
   await mkdir(path.join(f.target, 'src'));
   await mkdir(path.join(f.target, 'test'));
   for (const name of names) {
-    await writeFile(path.join(f.target, name), await readFile(new URL(`../target/${name}`, import.meta.url)));
+    await writeFile(path.join(f.target, name), name === 'test/example.test.js'
+      ? await originalExampleTest()
+      : await readFile(new URL(`../target/${name}`, import.meta.url)));
   }
   git(f.repo, 'add', '.'); git(f.repo, 'commit', '-qm', 'canonical target');
   const selected = { test: 'setup precedes the order-dependent check', file: 'test/example.test.js' };
