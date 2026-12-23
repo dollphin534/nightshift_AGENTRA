@@ -32,7 +32,7 @@ test('setup precedes the order-dependent check', async (t) => {
   let initialized = false;
   const setup = () => { initialized = true; };
   const check = () => { assert.equal(initialized, true); };
-  const operations = Math.random() < 0.5 ? [setup, check] : [check, setup];
+  const operations = [setup, check];
   for (const operation of operations) {
     await t.test(operation === setup ? 'setup' : 'check', operation);
   }
