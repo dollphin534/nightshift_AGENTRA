@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { validateSetupOrderPreflight } from '../src/oracle.js';
+import { originalExampleTest } from './target-fixture.js';
 
 const names = ['package.json', 'src/helpers.js', 'test/example.test.js'];
 const selected = { test: 'setup precedes the order-dependent check', file: 'test/example.test.js' };
@@ -11,7 +12,7 @@ const newLine = 'const operations = [setup, check];';
 async function fixture() {
   const original = await Promise.all(names.map(async (name) => ({
     path: name, type: 'file', executable: false,
-    data: await readFile(new URL(`../target/${name}`, import.meta.url)),
+    data: name === selected.file ? Buffer.from(await originalExampleTest()) : await readFile(new URL(`../target/${name}`, import.meta.url)),
   })));
   const candidate = original.map((item) => ({ ...item, data: Buffer.from(item.data) }));
   const index = names.indexOf(selected.file);

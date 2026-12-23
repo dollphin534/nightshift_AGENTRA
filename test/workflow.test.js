@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runCrew } from '../src/workflow.js';
+import { originalExampleTest } from './target-fixture.js';
 
 test('resumes completed steps, retries rejected fixes in later cycles, and keeps a proven fix', async (t) => {
   const runsDir = await mkdtemp(path.join(tmpdir(), 'nightshift-'));
@@ -211,7 +212,7 @@ test('default fixer and guard resume a real committed fix and proof', async (t) 
     GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
     GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid' } }).trim();
   git('init', '-q');
-  const original = await readFile(new URL('../target/test/example.test.js', import.meta.url), 'utf8');
+  const original = await originalExampleTest();
   await writeFile(testFile, original);
   for (const file of ['package.json', 'src/helpers.js']) {
     await writeFile(path.join(target, file), await readFile(new URL(`../target/${file}`, import.meta.url)));
