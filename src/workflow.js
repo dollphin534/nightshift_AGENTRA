@@ -8,6 +8,8 @@ import { createAgents } from './agents.js';
 import { proveFix } from './proof.js';
 import { runFixer } from './fixer.js';
 import { guardFix as defaultGuardFix } from './guard.js';
+import { gatekeeper } from './gatekeeper.js';
+import { assertNoCredentials, redactCredentials } from './credentials.js';
 
 function stepKey(runId, name, identity = '') {
   const digest = createHash('sha256').update(JSON.stringify([runId, name, identity])).digest('hex');
@@ -28,9 +30,11 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
   pauseSeconds = process.env.CYCLE_PAUSE_SECONDS ?? 120, huntTests = hunt,
   onStep = () => {}, onSkip = () => {}, onStepStart = () => {}, agents = createAgents(),
   fixTest = runFixer, guardFix = defaultGuardFix,
-  prove = proveFix, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  prove = proveFix, runGate = gatekeeper, sonarRequired = process.env.SONAR_GATE_REQUIRED !== 'false',
+  now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
   if (typeof runId !== 'string' || !runId.trim()) throw new Error('RUN_ID must not be empty');
+  assertNoCredentials([runId, runsDir, logFile]);
   maxHours = setting(maxHours, 'MAX_HOURS');
   maxCycles = setting(maxCycles, 'MAX_CYCLES', { integer: true });
   pauseSeconds = setting(pauseSeconds, 'CYCLE_PAUSE_SECONDS', { allowZero: true });
@@ -43,19 +47,21 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
   let cycle = 0;
   let currentStep = 'startup';
   let startedAt = now();
-  const log = (message) => appendFile(logfile, `${new Date(now()).toISOString()} ${message.replace(/[\r\n]+/g, ' ')}\n`);
+  const log = (message) => appendFile(logfile, `${new Date(now()).toISOString()} ${redactCredentials(message).replace(/[\r\n]+/g, ' ')}\n`);
   const timer = setInterval(() => {
-    void log(`heartbeat cycle=${cycle} step=${currentStep} elapsed_seconds=${Math.floor((now() - startedAt) / 1000)}`).catch(console.error);
+    void log(`heartbeat cycle=${cycle} step=${currentStep} elapsed_seconds=${Math.floor((now() - startedAt) / 1000)}`).catch((error) => console.error(redactCredentials(error.message)));
   }, 5 * 60 * 1000);
   timer.unref();
 
-  async function step(name, identity, execute, metadata = {}) {
+  async function step(name, identity, execute, metadata = {}, { reuse = true } = {}) {
+    assertNoCredentials([name, identity, metadata]);
     currentStep = name;
     const id = stepKey(runId, name, identity);
     await log(`step start ${name}`);
     try {
       const existing = await store.get(id);
-      if (existing?.status === 'succeeded') {
+      if (reuse && existing?.status === 'succeeded') {
+        assertNoCredentials(existing.run.output);
         await onSkip(name);
         await log(`step end ${name} skipped=true`);
         return existing.run.output;
@@ -70,13 +76,16 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
       const input = { input: {} };
       const result = await app.runWorkflow(workflow, input.input);
       if (result.status !== 'succeeded') throw new Error(`Workflow step ${name} failed: ${JSON.stringify(result.steps)}`);
+      assertNoCredentials(result.output);
       await store.save({ workflow: workflow.workflow, input, run: { ...result, id },
         metadata: { runId, step: name, identity, ...metadata } });
       await log(`step end ${name} skipped=false`);
       await onStep(name, result.output);
       return result.output;
     } catch (error) {
-      await log(`step end ${name} error=${error.message}`);
+      const message = redactCredentials(error?.message || String(error));
+      await log(`step end ${name} error=${message}`);
+      if (message !== error?.message) throw new Error(message);
       throw error;
     }
   }
@@ -90,8 +99,8 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
     const text = `# Night Shift report\n\nRun: ${runId}\nCycles: ${state.cycles}\nRestarts: ${restarts}\nFinal: ${final}\n\n` +
       `## Wins\n\n\`\`\`json\n${JSON.stringify(wins, null, 2)}\n\`\`\`\n\n` +
       `## Failures, diagnoses, reviews and guards\n\n\`\`\`json\n${JSON.stringify(failures, null, 2)}\n\`\`\`\n\n` +
-      `## Sonar gate\n\nnot available\n`;
-    await writeFile(reportPath, text);
+      `## Sonar gate\n\n\`\`\`json\n${JSON.stringify(state.results.map(({ finding, sonar }) => ({ test: finding.test, ...sonar })), null, 2)}\n\`\`\`\n`;
+    await writeFile(reportPath, redactCredentials(text));
   }
 
   try {
@@ -105,7 +114,10 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
     const records = await store.list();
     const completed = records.filter((record) => record.metadata?.runId === runId && record.metadata?.kind === 'cycle' && record.status === 'succeeded')
       .sort((a, b) => a.metadata.cycle - b.metadata.cycle);
-    if (completed.length) state = completed[completed.length - 1].run.output;
+    if (completed.length) {
+      state = completed[completed.length - 1].run.output;
+      assertNoCredentials(state);
+    }
     const deadline = startedAt + maxHours * 3600000;
     while (state.cycles < maxCycles && now() < deadline) {
       cycle = state.cycles + 1;
@@ -141,11 +153,24 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
             try { proof = await prove({ test: finding, branch: guard.commit || fix.branch, runs: 20 }); }
             catch (error) { proof = { runs: 0, failures: 0, error: error.message }; }
           }
-          return { guard, reviewer, proof, sonar: 'not available',
+          return { guard, reviewer, proof,
             kept: Boolean(fix.ok && fix.branch && guard.ok && reviewer.verdict === 'approve' && proof.runs > 0 && proof.failures === 0) };
         });
-        state.attempts[identity] = { count: previous.count + 1, kept: check.kept };
-        state.results.push({ cycle, attempt: previous.count + 1, finding, diagnosis, fix, ...check });
+        let sonar = { verdict: 'not_run', reason: 'Local checks did not pass.', prUrl: null };
+        if (check.kept) {
+          // Keep gate checkpoints separate without renumbering prior steps. Gate
+          // results are snapshots: an incomplete cycle must revalidate live state.
+          sonar = await step(`cycle:${cycle}:gate:${finding.test}`, identity, async () => {
+            if (!check.guard.commit) return { verdict: 'unavailable', reason: 'Guard did not provide a verified commit.', prUrl: null };
+            try { return await runGate({ branch: fix.branch, commit: check.guard.commit, test: finding.test,
+              cwd: path.resolve(process.env.TARGET_DIR || './target') }); }
+            catch { return { verdict: 'unavailable', reason: 'Gatekeeper failed.', prUrl: null }; }
+          }, {}, { reuse: false });
+        }
+        const kept = check.kept && (sonar.verdict === 'passed' ||
+          (!sonarRequired && ['unavailable', 'timed_out', 'pending'].includes(sonar.verdict)));
+        state.attempts[identity] = { count: previous.count + 1, kept };
+        state.results.push({ cycle, attempt: previous.count + 1, finding, diagnosis, fix, ...check, sonar, kept });
       }
       state.cycles = cycle;
       await cycleStep('report', '', async () => { await report(); return { path: reportPath }; });
@@ -161,7 +186,9 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
     return { runId, ...state, restarts, report: { path: reportPath } };
   } catch (error) {
     await report(true);
-    await log(`stop run=${runId} error=${error.message}`);
+    const message = redactCredentials(error?.message || String(error));
+    await log(`stop run=${runId} error=${message}`);
+    if (message !== error?.message) throw new Error(message);
     throw error;
   } finally {
     clearInterval(timer);
@@ -170,15 +197,15 @@ export async function runCrew({ runId = process.env.RUN_ID || 'nightly',
 
 export function main() {
   return runCrew({
-    onSkip: (name) => console.log(`SKIPPED ${name}`),
+    onSkip: (name) => console.log(`SKIPPED ${redactCredentials(name)}`),
     onStepStart: async (name) => {
       if (process.env.NIGHTSHIFT_PLUG_TEST === '1' && name.includes(':fix:')) {
         console.log(`PLUG_TEST_IN_FIX ${name}`);
         await new Promise(() => setInterval(() => {}, 1000));
       }
     },
-  }).then((result) => console.log(JSON.stringify(result, null, 2))).catch((error) => {
-    console.error(error);
+  }).then((result) => console.log(redactCredentials(JSON.stringify(result, null, 2)))).catch((error) => {
+    console.error(redactCredentials(error?.stack || String(error)));
     process.exitCode = 1;
   });
 }
