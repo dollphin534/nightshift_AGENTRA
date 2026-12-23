@@ -253,7 +253,6 @@ it is never replaced by the main-branch result.
 - GitHub and GitHub Actions: pull requests and CI
 - Docker: isolated test runs
 - Node.js: runtime and test runner
-- Claude: helped debug a failing test and plan the submission
+- Claude and chatgpt: helped debug a failing test and plan the submission
 
-On macOS, run tests with `TMPDIR="$(cd "$TMPDIR" && pwd -P)" npm test`.
 
