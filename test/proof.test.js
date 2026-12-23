@@ -5,6 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { proveFix } from '../src/proof.js';
+import { originalExampleTest } from './target-fixture.js';
 
 function git(cwd, ...args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
@@ -29,7 +30,7 @@ test('the protected oracle rejects an altered base before starting Docker', asyn
   });
   git(repo, 'init', '-q');
   for (const name of ['package.json', 'src/helpers.js', 'test/example.test.js']) {
-    const data = await readFile(new URL(`../target/${name}`, import.meta.url), 'utf8');
+    const data = name === 'test/example.test.js' ? await originalExampleTest() : await readFile(new URL(`../target/${name}`, import.meta.url), 'utf8');
     await writeFile(path.join(target, name), name === 'src/helpers.js' ? `${data}\n` : data);
   }
   git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'altered base');
@@ -60,7 +61,7 @@ test('the oracle checks out the validated commit even if its branch moves', asyn
   });
   git(repo, 'init', '-q');
   for (const name of ['package.json', 'src/helpers.js', 'test/example.test.js']) {
-    await writeFile(path.join(target, name), await readFile(new URL(`../target/${name}`, import.meta.url)));
+    await writeFile(path.join(target, name), name === 'test/example.test.js' ? await originalExampleTest() : await readFile(new URL(`../target/${name}`, import.meta.url)));
   }
   git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base');
   const base = git(repo, 'rev-parse', 'HEAD');
