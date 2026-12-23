@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runFixer } from '../src/fixer.js';
 import { guardFix } from '../src/guard.js';
+import { validateSetupOrderPreflight } from '../src/oracle.js';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: { ...process.env,
   GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid' } }).trim();
@@ -80,6 +81,54 @@ test('commits new and modified files on an isolated branch and recovers after co
   assert.equal(recovered.ok, true, recovered.notes);
   assert.equal(recovered.branch, result.branch);
   assert.match(await readFile(recovered.diffPath, 'utf8'), /fresh\.js/);
+});
+
+test('setup-order prompt produces a guard- and oracle-compatible minimal patch', async (t) => {
+  const f = await fixture(t);
+  const names = ['package.json', 'src/helpers.js', 'test/example.test.js'];
+  await mkdir(path.join(f.target, 'src'));
+  await mkdir(path.join(f.target, 'test'));
+  for (const name of names) {
+    await writeFile(path.join(f.target, name), await readFile(new URL(`../target/${name}`, import.meta.url)));
+  }
+  git(f.repo, 'add', '.'); git(f.repo, 'commit', '-qm', 'canonical target');
+  const selected = { test: 'setup precedes the order-dependent check', file: 'test/example.test.js' };
+  const header = 'diff --git a/target/test/example.test.js b/target/test/example.test.js\n' +
+    '--- a/target/test/example.test.js\n+++ b/target/test/example.test.js\n';
+  const oldComment = '// Flaky: these operations are registered in a random order, but the check assumes setup ran first.';
+  const oldLine = '  const operations = Math.random() < 0.5 ? [setup, check] : [check, setup];';
+  const newLine = '  const operations = [setup, check];';
+  const patch = (changeComment) => header + '@@ -27,12 +27,12 @@\n' +
+    "   assert.equal(Math.floor(Date.now() / 1000) % 2, 0);\n });\n \n" +
+    (changeComment ? `-${oldComment}\n+// Run setup before the check that depends on it.\n` : ` ${oldComment}\n`) +
+    " test('setup precedes the order-dependent check', async (t) => {\n" +
+    '   let initialized = false;\n   const setup = () => { initialized = true; };\n' +
+    '   const check = () => { assert.equal(initialized, true); };\n' +
+    `-${oldLine}\n+${newLine}\n` +
+    "   for (const operation of operations) {\n     await t.test(operation === setup ? 'setup' : 'check', operation);\n   }\n";
+  const rejectedPatch = patch(true);
+  const options = { ...f.options, test: selected.test, finding: { file: selected.file } };
+  const dirs = [{ path: 'src', type: 'directory' }, { path: 'test', type: 'directory' }];
+  const original = await Promise.all(names.map(async (name) => ({ path: name, type: 'file', executable: false,
+    data: await readFile(path.join(f.target, name)) })));
+  async function check(patch, attempt, accepted) {
+    process.env.FAKE_PATCH = Buffer.from(patch).toString('base64');
+    const fix = await runFixer({ ...options, attempt });
+    assert.equal(fix.ok, true, fix.notes);
+    const guard = await guardFix({ finding: options.finding, fix, targetDir: f.target });
+    assert.equal(guard.ok, accepted, guard.notes);
+    if (!accepted) assert.match(guard.notes, /Unrecognized removed test code/);
+    const candidate = original.map((entry) => ({ ...entry, data: entry.path === selected.file
+      ? execFileSync('git', ['-C', f.repo, 'show', `${fix.branch}:target/${entry.path}`]) : entry.data }));
+    const validate = () => validateSetupOrderPreflight({ ...selected, original: [...original, ...dirs], candidate: [...candidate, ...dirs] });
+    if (accepted) assert.doesNotThrow(validate); else assert.throws(validate, /Oracle snapshot does not match/);
+    return JSON.parse(await readFile(process.env.FAKE_LOG, 'utf8')).args[1];
+  }
+  await check(rejectedPatch, 1, false);
+  const prompt = await check(patch(false), 2, true);
+  assert.match(prompt, /Keep every other byte unchanged/);
+  assert.match(prompt, /Do not rewrite the adjacent comment/);
+  assert.match(prompt, /only to that test/);
 });
 
 test('does not overwrite a colliding ref and separates attempts and runs', async (t) => {
