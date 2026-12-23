@@ -247,4 +247,13 @@ PR analysis and commit in SonarCloud. Missing or stale PR analysis times out;
 it is never replaced by the main-branch result.
 
 ## Tools used
+- Tirion: used to build the project and to generate candidate fixes
+- Omega: runs the durable workflow and resumes it after a restart
+- SonarQube Cloud: quality gate for pull requests and `main`
+- GitHub and GitHub Actions: pull requests and CI
+- Docker: isolated test runs
+- Node.js: runtime and test runner
+- Claude: helped debug a failing test and plan the submission
+
+On macOS, run tests with `TMPDIR="$(cd "$TMPDIR" && pwd -P)" npm test`.
 
